@@ -206,23 +206,23 @@ private:
     bool LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
-    /** Return false if block file or undo file flushing fails. */
-    [[nodiscard]] bool FlushBlockFile(int blockfile_num, bool fFinalize, bool finalize_undo) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Trim a block file the write position has left, and its undo file where that is finished too, without a
+     *  sync: both stay marked unsynced until whatever records their blocks in the block index syncs them. */
+    void TrimBlockFile(int blockfile_num, bool trim_undo) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Return false if undo file flushing fails. */
-    [[nodiscard]] bool FlushUndoFile(int block_file, bool finalize = false);
+    [[nodiscard]] bool FlushUndoFile(int block_file, bool finalize = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /**
      * Helper function performing various preparations before a block can be saved to disk:
      * Returns the correct position for the block to be saved, which may be in the current or a new
-     * block file depending on nAddSize. May flush the previous blockfile to disk if full, updates
+     * block file depending on nAddSize. May trim the previous blockfile if full (TrimBlockFile()), updates
      * blockfile info, and checks if there is enough disk space to save the block.
      *
      * The nAddSize argument passed to this function should include not just the size of the serialized CBlock, but also the size of
      * separator fields (STORAGE_HEADER_BYTES).
      */
     [[nodiscard]] FlatFilePos FindNextBlockPos(uint64_t nAddSize, unsigned int nHeight, uint64_t nTime) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    [[nodiscard]] bool FlushChainstateBlockFile(int tip_height) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     [[nodiscard]] bool FindUndoPos(BlockValidationState& state, int nFile, FlatFilePos& pos, uint64_t nAddSize) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     AutoFile OpenUndoFile(const FlatFilePos& pos, bool fReadOnly = false) const;
@@ -317,6 +317,27 @@ protected:
     /** Dirty block file entries. */
     std::set<int> m_dirty_fileinfo;
 
+    /**
+     * Block files and undo files written to since their last successful sync.
+     * A file enters its set when a position in it is claimed and leaves it
+     * when it is synced or pruned.
+     *
+     * The block index database never records BLOCK_HAVE_DATA or
+     * BLOCK_HAVE_UNDO for bytes a crash could still lose: whatever writes the
+     * index syncs the files of these sets first. An index entry that survives
+     * a crash must never point at bytes that did not. The sets are per file,
+     * so a block whose own bytes were synced counts as unsynced again when a
+     * later block is written into the same file; that errs on the safe side.
+     * The guarantee is per run: a block index written by a version without
+     * the rule is taken as it is, and so are the block files of a reindex.
+     */
+    std::set<int> m_unsynced_block_files GUARDED_BY(::cs_main);
+    std::set<int> m_unsynced_undo_files GUARDED_BY(::cs_main);
+    //! A flush of a block file or undo file failed: at the sync, before it (opening or
+    //! truncating the file) or after it (closing the file). Never reset: see
+    //! SyncWrittenFiles().
+    bool m_sync_failed GUARDED_BY(::cs_main){false};
+
 public:
     using Options = kernel::BlockManagerOpts;
     using ReadRawBlockResult = util::Expected<std::vector<std::byte>, ReadRawError>;
@@ -361,6 +382,15 @@ public:
     std::unique_ptr<BlockTreeDB> m_block_tree_db GUARDED_BY(::cs_main);
 
     void WriteBlockIndexDB() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    /**
+     * Sync every block file and undo file written to since its last sync,
+     * so that the block index may be written. Returns false if a sync
+     * failed, now or at any earlier point since startup. The failure is
+     * remembered, not the file: a later flush of the file, at the cursor,
+     * may still take it out of the unsynced set.
+     */
+    [[nodiscard]] bool SyncWrittenFiles() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 

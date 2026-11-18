@@ -298,6 +298,9 @@ void BlockManager::PruneOneBlockFile(const int fileNumber)
 
     m_blockfile_info.at(fileNumber) = CBlockFileInfo{};
     m_dirty_fileinfo.insert(fileNumber);
+    // No index entry refers to the file any more, so there is nothing left to sync.
+    m_unsynced_block_files.erase(fileNumber);
+    m_unsynced_undo_files.erase(fileNumber);
 }
 
 void BlockManager::FindFilesToPruneManual(
@@ -545,6 +548,30 @@ void BlockManager::WriteBlockIndexDB()
     m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks);
 }
 
+bool BlockManager::SyncWrittenFiles()
+{
+    AssertLockHeld(::cs_main);
+    // A sync that failed is not tried again: a second fsync of the same file can
+    // report success although the pages of the first were dropped. A flush that failed
+    // before its fsync (the file could not be opened or truncated) is treated the same:
+    // FlatFileSeq::Flush() does not say which it was, and failing is the safe side.
+    if (m_sync_failed) return false;
+    // Iterate over copies: a successful sync takes the file out of its set. The first failure ends the round,
+    // as the latch refuses the index write anyway, and is reported once (flushError()).
+    for (const int file : std::set<int>{m_unsynced_block_files}) {
+        if (!m_block_file_seq.Flush(FlatFilePos(file, m_blockfile_info.at(file).nSize), /*finalize=*/false)) {
+            m_sync_failed = true;
+            m_opts.notifications.flushError(_("Flushing block file to disk failed. This is likely the result of an I/O error."));
+            return false;
+        }
+        m_unsynced_block_files.erase(file);
+    }
+    for (const int file : std::set<int>{m_unsynced_undo_files}) {
+        if (!FlushUndoFile(file, /*finalize=*/false)) return false;
+    }
+    return true;
+}
+
 bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)
 {
     AssertLockHeld(::cs_main);
@@ -749,41 +776,27 @@ bool BlockManager::ReadBlockUndo(CBlockUndo& blockundo, const CBlockIndex& index
 
 bool BlockManager::FlushUndoFile(int block_file, bool finalize)
 {
+    AssertLockHeld(::cs_main);
     FlatFilePos undo_pos_old(block_file, m_blockfile_info[block_file].nUndoSize);
     if (!m_undo_file_seq.Flush(undo_pos_old, finalize)) {
+        m_sync_failed = true;
         m_opts.notifications.flushError(_("Flushing undo file to disk failed. This is likely the result of an I/O error."));
         return false;
     }
+    m_unsynced_undo_files.erase(block_file);
     return true;
 }
 
-bool BlockManager::FlushBlockFile(int blockfile_num, bool fFinalize, bool finalize_undo)
+void BlockManager::TrimBlockFile(int blockfile_num, bool trim_undo)
 {
     AssertLockHeld(::cs_main);
-    bool success = true;
-
-    if (m_blockfile_info.size() < 1) {
-        // Return if we haven't loaded any blockfiles yet. This happens during
-        // chainstate init, when we call ChainstateManager::MaybeRebalanceCaches() (which
-        // then calls FlushStateToDisk()), resulting in a call to this function before we
-        // have populated `m_blockfile_info` via LoadBlockIndexDB().
-        return true;
+    // A failed trim leaves pre-allocated bytes in the file and nothing else: its data and its sync are untouched.
+    if (!m_block_file_seq.Truncate(FlatFilePos(blockfile_num, m_blockfile_info[blockfile_num].nSize))) {
+        LogWarning("Failed to trim block file %05i", blockfile_num);
     }
-    assert(static_cast<int>(m_blockfile_info.size()) > blockfile_num);
-
-    FlatFilePos block_pos_old(blockfile_num, m_blockfile_info[blockfile_num].nSize);
-    if (!m_block_file_seq.Flush(block_pos_old, fFinalize)) {
-        m_opts.notifications.flushError(_("Flushing block file to disk failed. This is likely the result of an I/O error."));
-        success = false;
+    if (trim_undo && !m_undo_file_seq.Truncate(FlatFilePos(blockfile_num, m_blockfile_info[blockfile_num].nUndoSize))) {
+        LogWarning("Failed to trim undo file %05i", blockfile_num);
     }
-    // we do not always flush the undo file, as the chain tip may be lagging behind the incoming blocks,
-    // e.g. during IBD or a sync after a node going offline
-    if (!fFinalize || finalize_undo) {
-        if (!FlushUndoFile(blockfile_num, finalize_undo)) {
-            success = false;
-        }
-    }
-    return success;
 }
 
 BlockfileType BlockManager::BlockfileTypeForHeight(int height)
@@ -792,20 +805,6 @@ BlockfileType BlockManager::BlockfileTypeForHeight(int height)
         return BlockfileType::NORMAL;
     }
     return (height >= *m_snapshot_height) ? BlockfileType::ASSUMED : BlockfileType::NORMAL;
-}
-
-bool BlockManager::FlushChainstateBlockFile(int tip_height)
-{
-    AssertLockHeld(::cs_main);
-    auto& cursor = m_blockfile_cursors[BlockfileTypeForHeight(tip_height)];
-    // If the cursor does not exist, it means an assumeutxo snapshot is loaded,
-    // but no blocks past the snapshot height have been written yet, so there
-    // is no data associated with the chainstate, and it is safe not to flush.
-    if (cursor) {
-        return FlushBlockFile(cursor->file_num, /*fFinalize=*/false, /*finalize_undo=*/false);
-    }
-    // No need to log warnings in this case.
-    return true;
 }
 
 uint64_t BlockManager::CalculateCurrentUsage()
@@ -880,9 +879,9 @@ FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeig
     assert(nAddSize < max_blockfile_size);
 
     while (m_blockfile_info[nFile].nSize + nAddSize >= max_blockfile_size) {
-        // when the undo file is keeping up with the block file, we want to flush it explicitly
-        // when it is lagging behind (more blocks arrive than are being connected), we let the
-        // undo block write case handle it
+        // when the undo file is keeping up with the block file, it is trimmed here with the block
+        // file, and the write-out syncs both; when it is lagging behind (more blocks arrive than
+        // are being connected), the undo write of the file's last block finishes it
         finalize_undo = (static_cast<int>(m_blockfile_info[nFile].nHeightLast) ==
                          Assert(m_blockfile_cursors[chain_type])->undo_height);
 
@@ -903,18 +902,11 @@ FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeig
         LogDebug(BCLog::BLOCKSTORAGE, "Leaving block file %i: %s (onto %i) (height %i)\n",
                  last_blockfile, m_blockfile_info[last_blockfile].ToString(), nFile, nHeight);
 
-        // Do not propagate the return code. The flush concerns a previous block
-        // and undo file that has already been written to. If a flush fails
-        // here, and we crash, there is no expected additional block data
-        // inconsistency arising from the flush failure here. However, the undo
-        // data may be inconsistent after a crash if the flush is called during
-        // a reindex. A flush error might also leave some of the data files
-        // untrimmed.
-        if (!FlushBlockFile(last_blockfile, /*fFinalize=*/true, finalize_undo)) {
-            LogWarning(
-                          "Failed to flush previous block file %05i (finalize=1, finalize_undo=%i) before opening new block file %05i\n",
-                          last_blockfile, finalize_undo, nFile);
-        }
+        // The file is trimmed, not synced. It stays marked unsynced (m_unsynced_block_files, its undo file in
+        // m_unsynced_undo_files), and whatever records its blocks in the block index syncs it first
+        // (SyncWrittenFiles()). A sync here would be made under cs_main, holding every block being stored behind
+        // it, for a durability nothing reads yet.
+        TrimBlockFile(last_blockfile, /*trim_undo=*/finalize_undo);
         // No undo data yet in the new file, so reset our undo-height tracking.
         m_blockfile_cursors[chain_type] = BlockfileCursor{nFile};
     }
@@ -928,6 +920,8 @@ FlatFilePos BlockManager::FindNextBlockPos(uint64_t nAddSize, unsigned int nHeig
         m_opts.notifications.fatalError(_("Disk space is too low!"));
         return {};
     }
+    // The position is claimed: the file holds bytes its last sync did not cover.
+    m_unsynced_block_files.insert(nFile);
     if (bytes_allocated != 0 && IsPruneMode()) {
         m_check_for_pruning = true;
     }
@@ -971,6 +965,8 @@ bool BlockManager::FindUndoPos(BlockValidationState& state, int nFile, FlatFileP
     if (out_of_space) {
         return FatalError(m_opts.notifications, state, _("Disk space is too low!"));
     }
+    // The position is claimed: the file holds bytes its last sync did not cover.
+    m_unsynced_undo_files.insert(nFile);
     if (bytes_allocated != 0 && IsPruneMode()) {
         m_check_for_pruning = true;
     }

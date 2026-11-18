@@ -31,6 +31,7 @@
 #include <logging/timer.h>
 #include <node/blockstorage.h>
 #include <node/blockstore_machine.h>
+#include <node/durability_machine.h>
 #include <node/utxo_snapshot.h>
 #include <policy/ephemeral_policy.h>
 #include <policy/policy.h>
@@ -2868,6 +2869,13 @@ bool Chainstate::FlushStateToDisk(
             LogDebug(BCLog::COINDB, "Writing chainstate to disk: flush mode=%s, prune=%d, large=%d, critical=%d, periodic=%d",
                      FlushStateModeNames[size_t(mode)], fFlushForPrune, fCacheLarge, fCacheCritical, fPeriodicWrite);
 
+            // The order of the write-out, see node::FlushPhase. Each step is announced before it runs.
+            node::FlushPhase phase{node::FlushPhase::Start};
+            const auto step{[&phase](node::FlushStep next_step) {
+                const auto next{node::FLUSH_TABLE.Next(phase, next_step)};
+                if (Assume(next)) phase = *next;
+            }};
+
             // Ensure we can write block index
             if (!CheckDiskSpace(m_blockman.m_opts.blocks_dir)) {
                 return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
@@ -2875,9 +2883,12 @@ bool Chainstate::FlushStateToDisk(
             {
                 LOG_TIME_MILLIS_WITH_CATEGORY("write block and undo data to disk", BCLog::BENCH);
 
-                // First make sure all block and undo data is flushed to disk.
-                if (!m_blockman.FlushChainstateBlockFile(m_chain.Height())) {
-                    // FlushChainstateBlockFile() already reported the specific error through flushError()
+                // First make sure all block and undo data is flushed to disk: every file written
+                // to since its last sync (this chainstate's, an undo file whose block file was
+                // left behind, the other chainstate's file).
+                step(node::FlushStep::SyncFiles);
+                if (!m_blockman.SyncWrittenFiles()) {
+                    // The specific error was already reported through flushError()
                     return state.Error("Failed to flush block or undo file");
                 }
             }
@@ -2886,12 +2897,14 @@ bool Chainstate::FlushStateToDisk(
             {
                 LOG_TIME_MILLIS_WITH_CATEGORY("write block index to disk", BCLog::BENCH);
 
+                step(node::FlushStep::WriteIndex);
                 m_blockman.WriteBlockIndexDB();
             }
             // Finally remove any pruned files
             if (fFlushForPrune) {
                 LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCH);
 
+                step(node::FlushStep::Unlink);
                 m_blockman.UnlinkPrunedFiles(setFilesToPrune);
             }
 
@@ -2905,6 +2918,7 @@ bool Chainstate::FlushStateToDisk(
                     return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
                 }
                 // Flush the chainstate (which may refer to block index entries).
+                step(node::FlushStep::WriteCoins);
                 empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
                 m_last_flushed_block = m_blockman.LookupBlockIndex(CoinsTip().GetBestBlock());
                 full_flush_completed = true;
@@ -6155,7 +6169,14 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
     };
 
     CCoinsViewDB& validated_coins_db = validated_cs.CoinsDB();
-    validated_cs.ForceFlushStateToDisk();
+    // The hash is taken of the coins on disk: were they not all written, a valid snapshot would be judged
+    // against an older set and discarded. A write that failed (now, or a sync that failed earlier and keeps every
+    // later write from landing) is no verdict on the snapshot.
+    if (BlockValidationState flush_state; !validated_cs.FlushStateToDisk(flush_state, FlushStateMode::FORCE_FLUSH)) {
+        LogWarning("[snapshot] the validated chainstate could not be written (%s); the snapshot is not judged",
+                   flush_state.ToString());
+        return SnapshotCompletionResult::STATS_FAILED;
+    }
 
     const auto& maybe_au_data = m_options.chainparams.AssumeutxoForHeight(validated_cs.m_chain.Height());
     if (!maybe_au_data) {

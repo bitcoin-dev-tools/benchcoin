@@ -1338,6 +1338,9 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, st
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
 
+    // Precondition O5 (validation.h): the requests of message processing are for blocks that
+    // are not stored. Not asserted here: the getblockfrompeer RPC checks for the data in one
+    // hold of cs_main and requests in another, and may ask for a block stored in between.
     Assume(mapBlocksInFlight.count(hash) <= MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK);
 
     // Short-circuit most stuff in case it is from the same node
@@ -1443,7 +1446,10 @@ int64_t PeerManagerImpl::ApproximateBestBlockDepth() const
 
 bool PeerManagerImpl::CanDirectFetch()
 {
-    return m_chainman.ActiveChain().Tip()->Time() > NodeClock::now() - m_chainparams.GetConsensus().PowTargetSpacing() * 20;
+    // The tip's time from the published snapshot, no lock needed; the callers hold cs_main for their own reads.
+    const node::TipSnapshot tip{m_chainman.PublishedTip()};
+    Assert(tip.HasTip());
+    return NodeSeconds{std::chrono::seconds{tip.time}} > NodeClock::now() - m_chainparams.GetConsensus().PowTargetSpacing() * 20;
 }
 
 static bool PeerHasHeader(CNodeState *state, const CBlockIndex *pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -2582,6 +2588,7 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
         if (pindex) {
             if (pindex->HaveNumChainTxs() && !pindex->IsValid(BLOCK_VALID_SCRIPTS) &&
                     pindex->IsValid(BLOCK_VALID_TREE)) {
+                // Precondition O1 (validation.h):
                 // If we have the block and all of its parents, but have not yet validated it,
                 // we might be in the middle of connecting it (ie in the unlock of cs_main
                 // before ActivateBestChain but after AcceptBlock).
@@ -2879,12 +2886,13 @@ bool PeerManagerImpl::CheckHeadersPoW(const std::vector<CBlockHeader>& headers, 
 arith_uint256 PeerManagerImpl::GetAntiDoSWorkThreshold()
 {
     arith_uint256 near_chaintip_work = 0;
-    LOCK(cs_main);
-    if (m_chainman.ActiveChain().Tip() != nullptr) {
-        const CBlockIndex *tip = m_chainman.ActiveChain().Tip();
+    // Facts read: the tip's work and bits, from one block. Condition: none; the threshold is a
+    // bound on what is worth storing and a tip one block older gives a bound as good.
+    const node::TipSnapshot tip{m_chainman.PublishedTip()};
+    if (tip.HasTip()) {
         // Use a 144 block buffer, so that we'll accept headers that fork from
         // near our tip.
-        near_chaintip_work = tip->nChainWork - std::min<arith_uint256>(144*GetBlockProof(*tip), tip->nChainWork);
+        near_chaintip_work = tip.chain_work - std::min<arith_uint256>(144 * GetBitsProof(tip.bits), tip.chain_work);
     }
     return std::max(near_chaintip_work, m_chainman.MinimumChainWork());
 }
@@ -3698,6 +3706,9 @@ void PeerManagerImpl::ProcessCompactBlockTxns(CNode& pfrom, Peer& peer, const Bl
 {
     std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
     bool fBlockRead{false};
+    // Precondition O13 (validation.h): as at the BLOCK message, the request for a block that
+    // is complete is removed below, before ProcessBlock() stores the block.
+    AssertLockHeld(g_msgproc_mutex);
     {
         LOCK(cs_main);
 
@@ -4503,6 +4514,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         // We might have announced the currently-being-connected tip using a
         // compact block, which resulted in the peer sending a getblocks
         // request, which we would otherwise respond to without the new block.
+        // (Precondition O1 in validation.h.)
         // To avoid this situation we simply verify that we are on our best
         // known chain now. This is super overkill, but we handle it better
         // for getheaders requests, and there are no known nodes which support
@@ -4586,16 +4598,23 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
         FlatFilePos block_pos{};
         {
-            LOCK(cs_main);
-
-            const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(req.blockhash);
-            if (!pindex || !(pindex->nStatus & BLOCK_HAVE_DATA)) {
+            // Facts read in one hold: the block's entry (data present, height, position) and the tip's
+            // height, so that the depth test speaks of a moment at which the data was there. The position
+            // is used after the hold (O11): a block this near the tip is hardly pruned meanwhile.
+            std::optional<node::BlockFacts> facts;
+            int tip_height;
+            {
+                LOCK(cs_main);
+                facts = m_chainman.m_blockman.LookupBlockFacts(req.blockhash);
+                tip_height = m_chainman.ActiveChain().Height();
+            }
+            if (!facts || !facts->HaveData()) {
                 LogDebug(BCLog::NET, "Peer %d sent us a getblocktxn for a block we don't have\n", pfrom.GetId());
                 return;
             }
 
-            if (pindex->nHeight >= m_chainman.ActiveChain().Height() - MAX_BLOCKTXN_DEPTH) {
-                block_pos = pindex->GetBlockPos();
+            if (facts->height >= tip_height - MAX_BLOCKTXN_DEPTH) {
+                block_pos = facts->data_pos;
             }
         }
 
@@ -5132,6 +5151,12 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             // Always process the block if we requested it, since we may
             // need it even when it's not a candidate for a new best tip.
             forceProcessing = IsBlockRequested(hash);
+            // Precondition O13 (validation.h): the request is removed before the block is stored,
+            // which leaves the block neither in flight nor stored until ProcessBlock() below
+            // returns. No message asks for it again in between because messages are processed on
+            // this one thread. The getblockfrompeer RPC can; the second copy then arrives for a
+            // block that is stored, which AcceptBlock() handles.
+            AssertLockHeld(g_msgproc_mutex);
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and

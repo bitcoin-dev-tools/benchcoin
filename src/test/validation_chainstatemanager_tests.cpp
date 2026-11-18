@@ -798,6 +798,47 @@ BOOST_FIXTURE_TEST_CASE(chainstatemanager_snapshot_init, SnapshotTestSetup)
     }
 }
 
+//! The published tip is the current chainstate's at each change a snapshot makes to which chainstate that is,
+//! checked straight after the change (a block connected later would publish it again), with the sequence advanced:
+//! its activation (AddChainstate()) publishes in its hold; an invalid snapshot found at completion makes the
+//! validated chainstate current, marked under the hold (MarkTipChanged()) and published at its end by the hold's
+//! TipPublisher, as in the ActivateBestChain() step that finds it.
+BOOST_FIXTURE_TEST_CASE(chainstatemanager_snapshot_publishes_its_tip, SnapshotTestSetup)
+{
+    ChainstateManager& chainman{*Assert(m_node.chainman)};
+    const auto published_is_current{[&] {
+        const node::TipSnapshot published{chainman.PublishedTip()};
+        LOCK(::cs_main);
+        BOOST_CHECK(!chainman.TipUnpublished());
+        BOOST_CHECK(published.hash == chainman.CurrentChainstate().m_chain.Tip()->GetBlockHash());
+        BOOST_CHECK_EQUAL(published.height, chainman.CurrentChainstate().m_chain.Height());
+        return published.sequence;
+    }};
+    mineBlocks(10); // the height of the regtest snapshot
+    const uint64_t before{published_is_current()};
+    BOOST_REQUIRE(CreateAndActivateUTXOSnapshot(this));
+    const uint64_t activated{published_is_current()};
+    BOOST_CHECK_GT(activated, before);
+
+    Chainstate& snapshot_cs{chainman.ActiveChainstate()};
+    Chainstate& validated_cs{*Assert(WITH_LOCK(cs_main, return chainman.HistoricalChainstate()))};
+    m_node.notifications->m_shutdown_on_fatal_error = false;
+    // A coin the snapshot does not have, so that the validated chainstate's hash does not match it.
+    Coin badcoin;
+    badcoin.out.nValue = m_rng.rand32();
+    badcoin.nHeight = 1;
+    badcoin.out.scriptPubKey.assign(m_rng.randbits(6), 0);
+    WITH_LOCK(::cs_main, validated_cs.CoinsTip().AddCoin(COutPoint{Txid::FromUint256(m_rng.rand256()), 0}, std::move(badcoin), false));
+    {
+        LOCK(::cs_main);
+        const TipPublisher publish_at_end{chainman};
+        BOOST_REQUIRE_EQUAL(chainman.MaybeValidateSnapshot(validated_cs, snapshot_cs), SnapshotCompletionResult::HASH_MISMATCH);
+        BOOST_CHECK(&chainman.CurrentChainstate() == &validated_cs);
+        BOOST_CHECK(chainman.TipUnpublished());
+    }
+    BOOST_CHECK_GT(published_is_current(), activated);
+}
+
 BOOST_FIXTURE_TEST_CASE(chainstatemanager_snapshot_completion, SnapshotTestSetup)
 {
     this->SetupSnapshot();

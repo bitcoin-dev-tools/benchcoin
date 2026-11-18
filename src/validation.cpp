@@ -2919,6 +2919,14 @@ bool Chainstate::FlushStateToDisk(
 {
     LOCK(cs_main);
     assert(this->CanFlushToDisk());
+    // Precondition O8: a flush never sees a half-applied block. The coins' best block is the tip,
+    // its parent (inside DisconnectTip(), which writes before the tip moves), or
+    // the one block on top of it: inside ConnectTip() while that block is connected, and in
+    // every later flush (at shutdown, from an RPC) if a write-out failed there.
+    if (const uint256 best{CoinsTip().GetBestBlock()}; !best.IsNull() && m_chain.Tip()) {
+        const CBlockIndex* best_index{m_blockman.LookupBlockIndex(best)};
+        Assume(best_index && (best_index == m_chain.Tip() || best_index == m_chain.Tip()->pprev || best_index->pprev == m_chain.Tip()));
+    }
     std::set<int> setFilesToPrune;
     bool full_flush_completed = false;
 
@@ -3221,6 +3229,9 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     }
 
     const auto store_before{BlockStoreStateOf(*pindexDelete, m_chain)};
+    // Before the tip and the initial block download latch change. Only the current chainstate's tip is
+    // published: a historical chainstate's move would send readers to cs_main for a value that stays.
+    if (this == &m_chainman.CurrentChainstate()) m_chainman.MarkTipChanged();
     m_chain.SetTip(*pindexDelete->pprev);
     CheckBlockStoreTransition(store_before, BlockStoreEvent::Disconnect, *pindexDelete, m_chain);
     m_chainman.UpdateIBDStatus();
@@ -3229,6 +3240,9 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     if (m_chainman.m_options.signals) {
+        // Precondition O7: queued under cs_main, in the hold in which the block left the chain. True by
+        // the statement above; checked so that a reordering of this function keeps it.
+        Assume(!m_chain.Contains(*pindexDelete));
         m_chainman.m_options.signals->BlockDisconnected(std::move(pblock), pindexDelete);
     }
     return true;
@@ -3255,6 +3269,7 @@ bool Chainstate::ConnectTip(
     AssertLockHeld(cs_main);
     if (m_mempool) AssertLockHeld(m_mempool->cs);
 
+    // Precondition O9: a block is connected on top of the tip and nowhere else.
     assert(pindexNew->pprev == m_chain.Tip());
     // Read block from disk.
     const auto time_1{SteadyClock::now()};
@@ -3278,6 +3293,7 @@ bool Chainstate::ConnectTip(
         CoinsViewOverlay& view{*m_coins_views->m_connect_block_view};
         const auto reset_guard{view.StartFetching(*block_to_connect)};
         bool rv = ConnectBlock(*block_to_connect, state, pindexNew, view);
+        // Precondition O3: the verdict is delivered under cs_main, before the tip moves below.
         if (m_chainman.m_options.signals) {
             m_chainman.m_options.signals->BlockChecked(block_to_connect, state);
         }
@@ -3320,6 +3336,9 @@ bool Chainstate::ConnectTip(
     }
     // Update m_chain & related variables.
     const auto store_before{BlockStoreStateOf(*pindexNew, m_chain)};
+    // Before the tip and the initial block download latch change. Only the current chainstate's tip is
+    // published: a historical chainstate's move would send readers to cs_main for a value that stays.
+    if (this == &m_chainman.CurrentChainstate()) m_chainman.MarkTipChanged();
     m_chain.SetTip(*pindexNew);
     CheckBlockStoreTransition(store_before, BlockStoreEvent::Connect, *pindexNew, m_chain);
     m_chainman.UpdateIBDStatus();
@@ -3354,6 +3373,10 @@ bool Chainstate::ConnectTip(
     m_chainman.MaybeValidateSnapshot(*this, current_cs);
 
     connected_blocks.emplace_back(pindexNew, std::move(block_to_connect));
+    // Precondition O7: the signal for this block names what is stored and connected. True by the
+    // statements above (the block store's Connect and SetTip()); checked so that a reordering of this
+    // function keeps it.
+    Assume((pindexNew->nStatus & BLOCK_HAVE_DATA) && m_chain.Tip() == pindexNew);
     return true;
 }
 
@@ -3536,6 +3559,55 @@ void ChainstateManager::UpdateIBDStatus()
     m_cached_is_ibd.store(false, std::memory_order_relaxed);
 }
 
+node::TipSnapshot ChainstateManager::CurrentTipSnapshot() const
+{
+    AssertLockHeld(::cs_main);
+    node::TipSnapshot snapshot;
+    if (const CBlockIndex* tip{CurrentChainstate().m_chain.Tip()}) {
+        snapshot.hash = tip->GetBlockHash();
+        snapshot.height = tip->nHeight;
+        snapshot.chain_work = tip->nChainWork;
+        snapshot.time = tip->GetBlockTime();
+        snapshot.bits = tip->nBits;
+    }
+    snapshot.sequence = m_tip_sequence;
+    return snapshot;
+}
+
+void ChainstateManager::PublishTip()
+{
+    AssertLockHeld(::cs_main);
+    Chainstate& chainstate{CurrentChainstate()};
+    if (const CBlockIndex* tip{chainstate.m_chain.Tip()}) {
+        // Precondition O6: what is published is fully connected. The coins' best block is the
+        // tip; after a write-out that failed inside ConnectTip() it is the block that was
+        // being connected on top of it, and the node is stopping.
+        // After one that failed inside DisconnectTip() it is the tip's parent, which the tip
+        // has not moved to, and the node is stopping too.
+        Assume(tip->HaveNumChainTxs());
+        if (chainstate.CanFlushToDisk()) {
+            const uint256 best{chainstate.CoinsTip().GetBestBlock()};
+            const CBlockIndex* best_index{best == tip->GetBlockHash() ? tip : m_blockman.LookupBlockIndex(best)};
+            Assume(best_index && (best_index == tip || best_index == tip->pprev || best_index->pprev == tip));
+        }
+    }
+    node::TipSnapshot next{CurrentTipSnapshot()};
+    const node::TipSnapshot last{m_published_tip.Get()};
+    if (next.sequence == last.sequence && next.hash != last.hash) {
+        // Nothing moved a tip: the first publication, or another chainstate became the current
+        // one. The value still gets a number of its own.
+        next.sequence = ++m_tip_sequence;
+    }
+    if (next.sequence != last.sequence) m_published_tip.Publish(next);
+    m_tip_unpublished.store(false);
+}
+
+TipPublisher::~TipPublisher()
+{
+    AssertLockHeld(::cs_main);
+    if (m_chainman.TipUnpublished()) m_chainman.PublishTip();
+}
+
 bool ChainstateManager::NotifyHeaderTip()
 {
     bool fNotify = false;
@@ -3603,6 +3675,9 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
 
         {
             LOCK(cs_main);
+            // Readers of the published tip see what this hold leaves behind, after its signals
+            // are queued and its notifications sent, and nothing in between.
+            const TipPublisher publish_at_end{m_chainman};
             {
             // Lock transaction pool for at least as long as it takes for connected_blocks to be consumed
             LOCK(MempoolMutex());
@@ -3816,6 +3891,7 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* const
         if (m_chainman.m_options.signals) LimitValidationInterfaceQueue(*m_chainman.m_options.signals);
 
         LOCK(cs_main);
+        const TipPublisher publish_at_end{m_chainman};
         // Lock for as long as disconnectpool is in scope to make sure MaybeUpdateMempoolForReorg is
         // called after DisconnectTip without unlocking in between
         LOCK(MempoolMutex());
@@ -3900,6 +3976,7 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* const
             setBlockIndexCandidates.erase(pindex);
         }
 
+        // Precondition O14 (validation.h):
         // If any new blocks somehow arrived while we were disconnecting
         // (above), then the pre-calculation of what should go into
         // setBlockIndexCandidates may have missed entries. This would
@@ -4059,6 +4136,7 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
                    pindex->nHeight, pindex->m_chain_tx_count, prev_tx_sum(*pindex), CLIENT_NAME, FormatFullVersion(), CLIENT_BUGREPORT);
             }
             pindex->m_chain_tx_count = prev_tx_sum(*pindex);
+            // Precondition O10: numbered as the block becomes linked, under cs_main.
             pindex->nSequenceId = nBlockSequenceId++;
             for (const auto& c : m_chainstates) {
                 c->TryAddBlockIndexCandidate(pindex);
@@ -4611,6 +4689,8 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
     // (but if it does not build on our best tip, let the SendMessages loop relay it)
+    // Precondition O4: the announcement goes out under cs_main, for a block on top of the tip
+    // (the condition below), before it is written (a stored block returned above).
     if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev && m_options.signals) {
         m_options.signals->NewPoWValidBlock(pindex, pblock);
     }
@@ -4630,6 +4710,9 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
             }
         }
         ReceivedBlockTransactions(block, pindex, blockPos);
+        // Precondition O2: stored means all of this, recorded in one hold of cs_main. This is
+        // what ReceivedBlockTransactions() just did; checked so that a split of that step keeps it.
+        Assume((pindex->nStatus & BLOCK_HAVE_DATA) && pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && !pindex->GetBlockPos().IsNull());
     } catch (const std::runtime_error& e) {
         return FatalError(GetNotifications(), state, strprintf(_("System error while saving block to disk: %s"), e.what()));
     }
@@ -4728,6 +4811,7 @@ BlockValidationState TestBlockValidity(
 {
     // Lock must be held throughout this function for two reasons:
     // 1. We don't want the tip to change during several of the validation steps
+    //    (precondition O15 in validation.h)
     // 2. To prevent a CheckBlock() race condition for fChecked, see ProcessNewBlock()
     AssertLockHeld(chainstate.m_chainman.GetMutex());
 
@@ -4820,8 +4904,10 @@ bool Chainstate::LoadChainTip()
     if (!pindex) {
         return false;
     }
+    m_chainman.MarkTipChanged();
     m_chain.SetTip(*pindex);
     m_chainman.UpdateIBDStatus();
+    m_chainman.PublishTip();
     m_last_flushed_block = pindex;
     tip = m_chain.Tip();
 
@@ -5401,6 +5487,7 @@ void ChainstateManager::CheckBlockIndex() const
         return;
     }
 
+    // Precondition O12 (validation.h): what is checked below holds whenever cs_main is free.
     LOCK(cs_main);
 
     // During a reindex, we read the genesis block and call CheckBlockIndex before ActivateBestChain,
@@ -6277,6 +6364,8 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
         validated_cs.SetTargetBlock(nullptr);
 
         unvalidated_cs.m_assumeutxo = Assumeutxo::INVALID;
+        // The validated chainstate is the current one from here on.
+        MarkTipChanged();
 
         auto rename_result = unvalidated_cs.InvalidateCoinsDBOnDisk();
         if (!rename_result) {
@@ -6451,6 +6540,7 @@ Chainstate& ChainstateManager::AddChainstate(std::unique_ptr<Chainstate> chainst
     // Set target block for historical chainstate to snapshot block.
     assert(!prev_chainstate.TargetBlockHash());
     prev_chainstate.SetTargetBlockHash(*Assert(chainstate->m_from_snapshot_blockhash));
+    MarkTipChanged();
     m_chainstates.push_back(std::move(chainstate));
     Chainstate& curr_chainstate{CurrentChainstate()};
     assert(&curr_chainstate == m_chainstates.back().get());
@@ -6460,6 +6550,8 @@ Chainstate& ChainstateManager::AddChainstate(std::unique_ptr<Chainstate> chainst
     assert(!prev_chainstate.m_mempool || prev_chainstate.m_mempool->size() == 0);
     assert(!curr_chainstate.m_mempool);
     std::swap(curr_chainstate.m_mempool, prev_chainstate.m_mempool);
+    // The current chainstate changed, and with it the tip.
+    PublishTip();
     return curr_chainstate;
 }
 
@@ -6522,11 +6614,14 @@ bool ChainstateManager::DeleteChainstate(Chainstate& chainstate)
                   fs::PathToString(db_path));
         return false;
     }
+    MarkTipChanged();
     std::unique_ptr<Chainstate> prev_chainstate{Assert(RemoveChainstate(chainstate))};
     Chainstate& curr_chainstate{CurrentChainstate()};
     assert(!prev_chainstate->m_mempool || prev_chainstate->m_mempool->size() == 0);
     assert(!curr_chainstate.m_mempool);
     std::swap(curr_chainstate.m_mempool, prev_chainstate->m_mempool);
+    // The current chainstate changed, and with it the tip.
+    PublishTip();
     return true;
 }
 

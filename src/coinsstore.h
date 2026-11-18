@@ -1,0 +1,942 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_COINSSTORE_H
+#define BITCOIN_COINSSTORE_H
+
+#include <coins.h>
+#include <script/script.h>
+#include <coins_entry_machine.h>
+#include <crypto/common.h>
+#include <kernel/caches.h>
+#include <memusage.h>
+#include <primitives/transaction.h>
+#include <sync.h>
+#include <uint256.h>
+#include <util/check.h>
+#include <util/hasher.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+/**
+ * A coin as the store's entries hold it: the amount and the coinbase flag of a Coin, and its output script inline
+ * up to INLINE (32) bytes, which covers P2PKH, P2SH and P2WPKH outputs as they are. The three standard outputs that
+ * are longer are kept as their 32 bytes of key or hash, the kind saying what goes around them: P2WSH and P2TR (34
+ * bytes) and P2PK with a compressed key (35). Any other longer script is on the heap. The coin's height is not here:
+ * the entry has it, in the word it has for its flags. Nothing is lost: a Coin
+ * converted to a StoredCoin and back, with its height, is the same coin. 40 bytes of no alignment, where a Coin is
+ * 56 aligned to eight, so that an entry and its key pack without padding (CoinsStore::Map::Cell).
+ */
+class StoredCoin
+{
+    //! The amount in seven bytes, as bytes (an amount would align the coin to eight): every amount an output may
+    //! carry (MoneyRange()) fits, and all seven bytes set is the spent marker.
+    static constexpr uint64_t SPENT_VALUE{(uint64_t{1} << 56) - 1};
+    unsigned char m_value[7]{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    void SetValue(CAmount amount)
+    {
+        Assert(amount == -1 || (amount >= 0 && static_cast<uint64_t>(amount) < SPENT_VALUE));
+        const uint64_t value{amount == -1 ? SPENT_VALUE : static_cast<uint64_t>(amount)};
+        for (size_t i{0}; i < sizeof(m_value); ++i) m_value[i] = static_cast<unsigned char>(value >> (8 * i));
+    }
+
+public:
+    static constexpr size_t INLINE{32};
+    //! The amount, read without making a Coin.
+    CAmount Amount() const
+    {
+        uint64_t value{0};
+        for (size_t i{0}; i < sizeof(m_value); ++i) value |= uint64_t{m_value[i]} << (8 * i);
+        return value == SPENT_VALUE ? CAmount{-1} : static_cast<CAmount>(value);
+    }
+
+    StoredCoin() = default;
+    StoredCoin(const StoredCoin&) = delete;
+    StoredCoin& operator=(const StoredCoin&) = delete;
+    StoredCoin& operator=(const Coin& coin)
+    {
+        AssignOutput(coin.out.nValue, coin.fCoinBase, coin.out.scriptPubKey);
+        return *this;
+    }
+    //! As the assignment of a Coin of these parts, without the Coin.
+    void AssignOutput(CAmount value, bool coinbase, const CScript& script)
+    {
+        Release();
+        SetValue(value);
+        fCoinBase = coinbase;
+        SetScript(script.data(), script.size());
+    }
+    ~StoredCoin() { Release(); }
+
+    //! As Coin::Clear().
+    void Clear()
+    {
+        Release();
+        SetValue(-1);
+        fCoinBase = false;
+    }
+
+    //! The coin as a Coin, made at `height`: what lookups hand out.
+    Coin ToCoin(uint32_t height) const
+    {
+        Coin coin;
+        if (IsSpent()) return coin;
+        coin.out.nValue = Amount();
+        unsigned char buffer[INLINE + 3];
+        const unsigned char* bytes{m_kind == HEAP ? HeapBlock() + sizeof(uint32_t) : buffer};
+        const size_t size{m_kind == HEAP ? HeapSize() : Expand(buffer)};
+        coin.out.scriptPubKey.assign(bytes, bytes + size);
+        coin.nHeight = height;
+        coin.fCoinBase = fCoinBase;
+        return coin;
+    }
+
+    //! As Coin::IsSpent() (CTxOut::IsNull()).
+    bool IsSpent() const { return Amount() == -1; }
+    //! As Coin::DynamicMemoryUsage(): the heap memory of a script kept on the heap.
+    size_t DynamicMemoryUsage() const { return m_kind == HEAP ? memusage::MallocUsage(sizeof(uint32_t) + HeapSize()) : 0; }
+
+private:
+    //! The script's kind: its length where it is inline as it is (0 to INLINE), one of the standard outputs kept as
+    //! their 32 bytes, or HEAP, where m_bytes holds the pointer and the allocation the script's length (four bytes)
+    //! and then its bytes. Seven bits of a byte whose eighth is the coinbase flag.
+    static constexpr uint8_t P2WSH{INLINE + 1}, P2TR{INLINE + 2}, P2PK_EVEN{INLINE + 3}, P2PK_ODD{INLINE + 4}, HEAP{0x7f};
+    static_assert(P2PK_ODD < HEAP && INLINE >= sizeof(unsigned char*));
+    uint8_t m_kind : 7 {0};
+
+public:
+    //! One type for both: a compiler that starts a new unit where the type changes (MSVC) would not pack a
+    //! bool into the kind's byte.
+    uint8_t fCoinBase : 1 {0};
+
+private:
+    unsigned char m_bytes[INLINE];
+
+    unsigned char* HeapBlock() const
+    {
+        unsigned char* block;
+        std::memcpy(&block, m_bytes, sizeof(block));
+        return block;
+    }
+    size_t HeapSize() const
+    {
+        uint32_t size;
+        std::memcpy(&size, HeapBlock(), sizeof(size));
+        return size;
+    }
+    //! The script of a coin not on the heap, written to `out` (INLINE + 3 bytes at most). Returns its length.
+    size_t Expand(unsigned char* out) const
+    {
+        switch (m_kind) {
+        case P2WSH:
+        case P2TR:
+            out[0] = m_kind == P2WSH ? OP_0 : OP_1;
+            out[1] = 32;
+            std::memcpy(out + 2, m_bytes, 32);
+            return 34;
+        case P2PK_EVEN:
+        case P2PK_ODD:
+            out[0] = 33;
+            out[1] = m_kind == P2PK_EVEN ? 0x02 : 0x03;
+            std::memcpy(out + 2, m_bytes, 32);
+            out[34] = OP_CHECKSIG;
+            return 35;
+        default: {
+            // Inline as it is: the kind is the script's length, at most INLINE.
+            const size_t size{std::min<size_t>(m_kind, INLINE)};
+            if (size) std::memcpy(out, m_bytes, size);
+            return size;
+        }
+        }
+    }
+    void SetScript(const unsigned char* bytes, size_t size)
+    {
+        if (size <= INLINE) {
+            m_kind = static_cast<uint8_t>(size);
+            if (size) std::memcpy(m_bytes, bytes, size);
+            return;
+        }
+        if (size == 34 && (bytes[0] == OP_0 || bytes[0] == OP_1) && bytes[1] == 32) {
+            m_kind = bytes[0] == OP_0 ? P2WSH : P2TR;
+            std::memcpy(m_bytes, bytes + 2, 32);
+            return;
+        }
+        if (size == 35 && bytes[0] == 33 && (bytes[1] == 0x02 || bytes[1] == 0x03) && bytes[34] == OP_CHECKSIG) {
+            m_kind = bytes[1] == 0x02 ? P2PK_EVEN : P2PK_ODD;
+            std::memcpy(m_bytes, bytes + 2, 32);
+            return;
+        }
+        auto* block{new unsigned char[sizeof(uint32_t) + size]};
+        const uint32_t size32{static_cast<uint32_t>(size)};
+        std::memcpy(block, &size32, sizeof(size32));
+        std::memcpy(block + sizeof(uint32_t), bytes, size);
+        std::memcpy(m_bytes, &block, sizeof(block));
+        m_kind = HEAP;
+    }
+    void Release() noexcept
+    {
+        if (m_kind == HEAP) delete[] HeapBlock();
+        m_kind = 0;
+    }
+};
+static_assert(sizeof(StoredCoin) == 40 && alignof(StoredCoin) == 1);
+
+/**
+ * The young tier of the UTXO set: the in-memory layer above the coins
+ * database that holds every coin changed since it was last written out and
+ * clean copies of old coins that lookups brought in. It is the chainstate's
+ * tip view, and it is a CCoinsViewCache to its callers: the same entry
+ * semantics (an entry is DIRTY when it differs from the database and FRESH
+ * when the database is known not to hold it, so a spent FRESH entry needs no
+ * erase) behind the same interface, with the base class's map unused.
+ *
+ *  - The map is sharded by the leading bytes of the txid, a shard being a
+ *    range of the database's keys, with one mutex per shard, held across the
+ *    lookup, compare and update of one entry, so that several threads can
+ *    mutate distinct entries at once.
+ *  - A write-out run takes every entry that differs from the database
+ *    (BeginWriteOut), streams them to the database a chunk at a time under
+ *    its two-head marker (StreamWriteOut), each chunk becoming clean as it
+ *    lands, and ends with the database at the tier's best block
+ *    (CommitWriteOut).
+ *  - Clean entries can be dropped on their own (DropClean): once a run has
+ *    landed that is every entry.
+ *  - A block's changes are made once the block is valid
+ *    (ApplyConfirmed), by several threads on disjoint shards. A change that
+ *    does not find the coin it expects is not made and is reported, and the
+ *    caller takes the block's other changes back.
+ *
+ * The owner serialises commits and runs (under cs_main); the shard locks make
+ * lookups from other threads safe meanwhile. AccessCoin() returns a reference
+ * to the calling thread's copy of the coin, valid until the thread's next
+ * call: no lock of the caller keeps a commit from spending the entry.
+ */
+class CoinsStore : public CCoinsViewCache
+{
+    struct Entry;
+    //! A map node: an outpoint and its entry. Nodes never move, so a run in flight refers to entries by node
+    //! pointer.
+    using Node = std::pair<const COutPoint, Entry>;
+
+public:
+    //! A write-out run between BeginWriteOut() and CommitWriteOut().
+    struct WriteOutRun {
+        //! The number of changes collected.
+        size_t count{0};
+        //! The tier's best block when the run was prepared: the marker's new head. Every write is the
+        //! outpoint's value in that block's state.
+        uint256 new_head;
+        //! The block whose state the database held before the run: the marker's old head.
+        uint256 old_head;
+        //! What the collected changes hold of the tier's memory.
+        size_t bytes{0};
+    };
+
+    //! The number of shards unless the caller names one: many against any number of threads a machine
+    //! runs, since a thread that finds a shard taken waits far longer than the hold it waits out. An
+    //! empty shard is a few hundred bytes.
+    static constexpr size_t DEFAULT_SHARDS{256};
+    //! `deterministic` fixes the salt of the shards' key hash (m_key_hasher), as it does the cache base's
+    //! (CCoinsViewCache), whose own map the store does not use.
+    explicit CoinsStore(CCoinsView* base_view, size_t shards = DEFAULT_SHARDS, bool deterministic = false);
+
+    // CCoinsView
+    //! The entry's coin as a copy, bringing it in from the base on a miss; nullopt if absent or spent.
+    std::optional<Coin> GetCoin(const COutPoint& outpoint) const override;
+    std::optional<Coin> PeekCoin(const COutPoint& outpoint) const override;
+    bool HaveCoin(const COutPoint& outpoint) const override;
+    uint256 GetBestBlock() const override;
+    //! A child cache's dirty entries become confirmed changes of this tier.
+    void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) override;
+
+    // CCoinsViewCache: changes one by one (the disconnect path, snapshot loading, tests).
+    void SetBestBlock(const uint256& block_hash) override;
+    bool HaveCoinInCache(const COutPoint& outpoint) const override;
+    const Coin& AccessCoin(const COutPoint& outpoint) const override;
+    void AddCoin(const COutPoint& outpoint, Coin&& coin, bool possible_overwrite) override;
+    //! Insert a coin known to be absent from the tier and the base (snapshot loading). Marked dirty, not fresh.
+    void EmplaceCoinInternalDANGER(const COutPoint& outpoint, Coin&& coin) override;
+    bool SpendCoin(const COutPoint& outpoint, Coin* moveto = nullptr) override;
+    //! Write everything dirty synchronously through the base and drop every entry.
+    void Flush(bool reallocate_cache = true) override;
+    //! Write everything dirty synchronously through the base, as a run, and keep the entries clean.
+    void Sync();
+    /**
+     * How the base takes its writes: the size of a batch (the database's batch size), and whether several
+     * threads may call its WriteRun() at once (the database's may). Flush() writes batches of up to that
+     * size, each the changes of neighbouring shards in the order of their keys: a range of the database's
+     * keys that no other batch of the flush reaches into (ShardIndex()). A flush of more than a few batches
+     * to a base that allows it has up to four workers, a range of the shards each, collecting and
+     * serializing its next batch while the database is busy with another's: the calling thread and tasks
+     * of the pool given to SetFlushHelpers(). Sync() streams its changes as a write-out run does
+     * (StreamWriteOut()), in batches of up to that size on the calling thread.
+     */
+    void SetBaseWrites(uint64_t batch_bytes, bool concurrent)
+    {
+        m_batch_bytes = batch_bytes;
+        m_base_concurrent = concurrent;
+    }
+    //! The pool a flush's further workers run on, as tasks (the node's connect pool). Without one, the
+    //! calling thread writes every range, one after the other.
+    void SetFlushHelpers(std::shared_ptr<ThreadPool> pool) { m_flush_helpers = std::move(pool); }
+    void Uncache(const COutPoint& outpoint) override;
+    unsigned int GetCacheSize() const override;
+    size_t GetDirtyCount() const noexcept override;
+    size_t DynamicMemoryUsage() const override;
+    void SanityCheck() const override;
+    //! Not meaningful for the tier.
+    void Reset() noexcept override;
+
+    // The tier's own interface.
+    //! One of a block's changes, for ApplyConfirmed(): an unspent coin is the outpoint's creation, a spent one
+    //! its spend. The outpoint and the coin stay where the caller has them, for the length of the call: a
+    //! change is no copy of either.
+    struct Change {
+        const COutPoint* outpoint;
+        Coin* coin;
+        //! For a create: a live coin under it is a BIP30 overwrite, allowed only with this, as AddCoin().
+        bool possible_overwrite{false};
+        //! For a spend: `coin`, spent, has the height and the coinbase flag of the coin the block validated
+        //! the spend against, and another coin met at the apply is a conflict.
+        bool known_coin{false};
+        //! For a create: the coin's script, where `coin` holds all but it.
+        const CScript* script{nullptr};
+    };
+    /**
+     * The shard of an outpoint, by the leading bytes of its txid as the database's key begins with them:
+     * the shards are consecutive ranges of the database's keys in the order of their index
+     * (SetBaseWrites()), and a commit groups a block's changes by it. A transaction's outputs share a shard.
+     * Whoever makes a transaction can pick its shard by grinding, which buys contention on that shard and a
+     * larger share of a forced flush's scratch memory (WipeShard() stages a whole shard's changes), and
+     * nothing else: an entry's place in the shard's map is by the salted hash.
+     */
+    size_t ShardIndex(const COutPoint& outpoint) const { return (uint64_t{ReadBE32(outpoint.hash.ToUint256().data())} * m_shards.size()) >> 32; }
+    //! What ApplyConfirmed() tells of a call, for the caller that takes its changes back.
+    struct ConfirmedReport {
+        //! The changes that were not made, by the address of their outpoint.
+        std::vector<const COutPoint*> conflicted;
+        //! The coins that creates wrote over (Change::possible_overwrite), by the address of the create's outpoint.
+        std::vector<std::pair<const COutPoint*, Coin>> overwritten;
+        //! The creates that may overwrite and found no entry: what they wrote over, if anything, is the
+        //! database's coin (BaseCoin()).
+        std::vector<const COutPoint*> unread;
+    };
+    //! The changes of a block that validated, by several threads on disjoint shards. Returns
+    //! the conflicts: a spend whose coin is not there, or is another, and a create over a coin it may not
+    //! overwrite. A change that is a conflict is not made, the others are; `report` names them, so that the
+    //! caller can take the others back (with the inverse changes, as a disconnected block's).
+    //! A spend of a coin the tier does not hold takes the coin from `base_coin` where it gives one: the coin
+    //! the database holds under the outpoint, as the block read it, which nothing has changed since (a block
+    //! connected alone, from its undo data); else from a read of the database.
+    uint32_t ApplyConfirmed(std::vector<Change>&& changes, ConfirmedReport* report = nullptr, const std::function<const Coin*(const COutPoint&)>& base_coin = {});
+    size_t ShardCount() const { return m_shards.size(); }
+    //! The database's coin under `outpoint`, whatever the tier holds.
+    std::optional<Coin> BaseCoin(const COutPoint& outpoint) const { return base->GetCoin(outpoint); }
+
+    //! Drop every clean entry: the tier keeps what the database does not have.
+    void DropClean();
+
+    /**
+     * Open a run that carries every dirty entry, under the marker (`new_head`, the block the database holds).
+     *
+     * What the marker promises: before the run the database holds the state at old_head; each write sets
+     * an outpoint to its value at new_head; so a crash anywhere inside the run is repaired by undoing
+     * old_head down to its fork with new_head and re-applying up to new_head (ReplayBlocks), which
+     * rewrites every outpoint the two states can differ in.
+     */
+    std::unique_ptr<WriteOutRun> BeginWriteOut(const uint256& new_head);
+    /**
+     * Write the run through the base a chunk at a time, a chunk being one database batch of about
+     * `batch_bytes` (the database's batch size): collect a chunk of dirty entries from the shards'
+     * maps, each shard under its lock and the chunk filling across shards, write
+     * it with no shard locked, then settle the chunk's entries shard by shard through the node pointers
+     * kept (an entry changed since stays dirty and is collected again; a spent one is erased). Memory
+     * beyond the tier is one chunk's coins, whatever the size of the run; a run smaller than a chunk is one
+     * write. A collected entry is not FRESH: its value is on its way to the database. At most one chunk
+     * is outstanding, and a collected entry is never erased before its chunk settles, which is what keeps
+     * the pointers good.
+     *
+     * The last write closes the marker: the database holds new_head's state.
+     *
+     * Takes shard locks and touches nothing else of the tier, so it may run on another thread than the
+     * owner's. Throws what the base's WriteRun() throws; the run is then abandoned (AbandonWriteOut()).
+     */
+    void StreamWriteOut(WriteOutRun& run, uint64_t batch_bytes = DEFAULT_DB_CACHE_BATCH);
+    //! The run has landed: its head is the database's state from now on.
+    void CommitWriteOut(const WriteOutRun& run);
+    //! The run did not land (the node is going down). What it had collected counts as written in the tier and
+    //! may be missing in the database, so the tier refuses every later run and flush (FlushFailed()).
+    void AbandonWriteOut();
+    //! The block whose state the database holds, apart from the run in flight (null before any run).
+    const uint256& WrittenHead() const { return m_written_head; }
+    //! At start-up, after the database was found or made consistent with `block_hash`: nothing is dirty.
+    void InitWrittenHead(const uint256& block_hash) { m_written_head = block_hash; }
+    //! Whether a run is between BeginWriteOut() and CommitWriteOut().
+    bool RunInFlight() const { return m_run_in_flight; }
+    //! Whether a flush lost changes to a failed write. Nothing may be written after it (Flush()).
+    bool FlushFailed() const { return m_flush_failed; }
+
+private:
+    /**
+     * An entry is counted in its shard by its state: a dirty entry among those a write-out run carries; a
+     * run walks the shard's map.
+     *
+     * The flags, with whether the coin is spent, are the entry's state: what each flag means, which states
+     * there are and what leads from one to another is said in coins_entry_machine.h. The flags are written
+     * by Transit() and Enter() alone.
+     */
+    struct Entry {
+        //! The height the coin was made at, which the coin does not hold: a block height, below
+        //! MAX_COIN_HEIGHT. It and the flags share one word, of one type for all, as a compiler that starts a
+        //! new unit where the type changes (MSVC) would not pack them. The coin follows the node in a cell
+        //! (Map::Cell, Stored()): a spent cell is a cell without it.
+        uint32_t height : 24 {0};
+        uint32_t dirty : 1 {0};
+        uint32_t fresh : 1 {0};
+        uint32_t collected : 1 {0};
+        //! Out of its shard's counts: inserted just now, or while a change is made to it (Detach()).
+        uint32_t detached : 1 {1};
+        //! The entry lies in a spent cell (Map::SpentCell): it has no coin, and is spent. Its cell has no coin
+        //! to be read (SpentEntry(), CoinUsage()).
+        uint32_t spent_cell : 1 {0};
+    };
+    static constexpr int MAX_COIN_HEIGHT{1 << 24};
+    //! The huge page size the hint below is made for (x86-64's; elsewhere the hint is as harmless as none).
+    static constexpr size_t HUGE_PAGE_BYTES{size_t{2} << 20};
+    //! Memory of a multiple of HUGE_PAGE_BYTES, aligned to it, that the system is asked to back with huge
+    //! pages where it can (Linux's transparent huge pages, in their "madvise" or "always" mode): a lookup
+    //! lands on a random node of a large map, and with small pages misses the TLB for the bucket and again
+    //! for the node. Only a hint. Freed with FreeRegion().
+    static void* HintedRegion(size_t bytes);
+    //! The size of the regions a store's cells are carved from (CellPool).
+    static constexpr size_t NODE_REGION_BYTES{size_t{32} << 20};
+    static void FreeRegion(void* region) noexcept { ::operator delete(region, std::align_val_t{HUGE_PAGE_BYTES}); }
+    //! The regions of a pool (CellPool) and how far it has carved them, under the pool's mutex: all of a pool
+    //! but its cells' type. A class of its own, outside the template: clang's lock analysis does not see a
+    //! negative requirement of a member of a class template nested in a class.
+    class PoolRegions
+    {
+        mutable Mutex m_mutex;
+
+    public:
+        //! Enough for the pool of the smallest number of places per region (CellPool::MAX_REGIONS).
+        static constexpr size_t MAX_REGIONS{size_t{1} << 12};
+        PoolRegions(uint32_t slots, unsigned slot_bits, uint32_t kind, uint32_t chunk) : m_slots{slots}, m_slot_bits{slot_bits}, m_kind{kind}, m_chunk{chunk} {}
+        PoolRegions(const PoolRegions&) = delete;
+        PoolRegions& operator=(const PoolRegions&) = delete;
+        ~PoolRegions();
+        //! The number of the first of a chunk of cells no shard has had, which follow it in number and in memory.
+        uint32_t Chunk() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    protected:
+        //! The regions by number, each written once, before the first chunk of it is given (Chunk()), and read
+        //! without the mutex by the shards, for numbers given to them or found in their chains.
+        std::array<std::atomic<std::byte*>, MAX_REGIONS> m_regions{};
+
+    private:
+        const uint32_t m_slots;
+        const unsigned m_slot_bits;
+        const uint32_t m_kind;
+        const uint32_t m_chunk;
+        uint32_t m_regions_taken GUARDED_BY(m_mutex){0};
+        //! The next cell no shard has had, and how many follow it in its region.
+        uint32_t m_next GUARDED_BY(m_mutex){0};
+        uint32_t m_left GUARDED_BY(m_mutex){0};
+    };
+    //! A store's memory for cells of one size, from which its shards' maps take chunks and give out cells
+    //! themselves, under the shard's mutex (Map::Take()): regions of NODE_REGION_BYTES with the huge page hint
+    //! (HintedRegion()), carved in order and given back with the store.
+    //!
+    //! A cell has a number of 32 bits, which links hold in place of its address (At()): its region's number in
+    //! the high bits and its place in the region in the low ones. The first place of a region is never given,
+    //! so that no cell has the number 0. KIND is a bit every number of this pool's cells carries and no other
+    //! pool's does, so that a map whose chains link cells of two pools knows which one a number names
+    //! (Map::CellAt()).
+    template <typename T, uint32_t KIND = 0>
+    class CellPool : public PoolRegions
+    {
+    public:
+        static constexpr uint32_t SLOTS{static_cast<uint32_t>(NODE_REGION_BYTES / sizeof(T))};
+        static constexpr unsigned SLOT_BITS{static_cast<unsigned>(std::bit_width(SLOTS))};
+        //! 2^12 regions of 32 MiB for 84-byte cells, 128 GiB of them: the number's top bit is the kind's.
+        static constexpr size_t MAX_REGIONS{size_t{1} << (31 - SLOT_BITS)};
+        //! The cells a shard takes at a time: little is left untouched in each of hundreds of shards.
+        static constexpr uint32_t CHUNK{static_cast<uint32_t>((size_t{16} << 10) / sizeof(T))};
+        // A free cell holds a cell number in its first word (Map::Free()), and cells lie back to back.
+        static_assert(sizeof(T) >= sizeof(uint32_t) && sizeof(T) % alignof(uint32_t) == 0 && alignof(T) <= alignof(uint32_t));
+        static_assert(MAX_REGIONS <= PoolRegions::MAX_REGIONS);
+
+        CellPool() : PoolRegions{SLOTS, SLOT_BITS, KIND, CHUNK} {}
+        T* At(uint32_t number) const
+        {
+            if (number == 0) return nullptr;
+            number &= ~KIND;
+            std::byte* const base{m_regions[number >> SLOT_BITS].load(std::memory_order_relaxed)};
+            return reinterpret_cast<T*>(base + (number & ((uint32_t{1} << SLOT_BITS) - 1)) * sizeof(T));
+        }
+    };
+    /**
+     * A shard's table: chained, with nodes that never move (a run in flight points at them),
+     * of the std::unordered_map interface as far as the store uses it. The bucket array is a power of two
+     * and a chain ends at a link of zero. A caller with many keys for one shard hashes them first and asks
+     * for their buckets and nodes ahead (PrefetchAll()).
+     */
+    class Map
+    {
+    public:
+        //! What every cell is: the chain's link, the next cell's number (CellPool), 0 at the chain's end, and
+        //! the node. The map walks its chains through it, whichever kind a cell is.
+        struct CellHead {
+            uint32_t chain;
+            Node node;
+        };
+        //! A cell: the head and the entry's coin.
+        struct Cell : CellHead {
+            StoredCoin coin;
+        };
+        //! A spent entry's cell: the head alone, a cell without the coin. A spent entry the store keeps is dirty
+        //! and has no coin to say (an erase the database is owed), so it lies in one of these where that saves
+        //! memory (ShrinkSaves(), Entry::spent_cell).
+        using SpentCell = CellHead;
+        //! The node follows the link without padding, so that the link and the key are a cell's first bytes,
+        //! and the coin follows the node. Cells lie back to back in their region (CellPool) and are not a
+        //! multiple of half a cache line long: a cell starts anywhere in a line and may lie across three
+        //! (PrefetchAll()).
+        static constexpr size_t NODE_OFFSET{sizeof(uint32_t)};
+        static constexpr size_t LINE_BYTES{64};
+        static_assert(sizeof(Entry) == sizeof(uint32_t) && alignof(Entry) == alignof(uint32_t));
+        static_assert(NODE_OFFSET + sizeof(COutPoint) <= LINE_BYTES && alignof(Node) <= alignof(uint32_t) && sizeof(CellHead) == NODE_OFFSET + sizeof(Node));
+        static_assert(sizeof(Cell) == sizeof(CellHead) + sizeof(StoredCoin) && sizeof(Cell) <= 2 * LINE_BYTES);
+        // An entry's cell is found from the entry (Stored()).
+        static_assert(std::is_standard_layout_v<Node> && std::is_standard_layout_v<CellHead>);
+        static constexpr uint32_t SPENT_KIND{uint32_t{1} << 31};
+        //! The store's memory for cells, which its shards' maps share (Use()).
+        struct Pools {
+            CellPool<Cell> cells;
+            CellPool<SpentCell, SPENT_KIND> spent;
+        };
+        //! What a spent cell saves against a cell.
+        static constexpr size_t SPENT_SAVING{sizeof(Cell) - sizeof(SpentCell)};
+        CellHead* CellAt(uint32_t number) const
+        {
+            if (number & SPENT_KIND) return m_pools->spent.At(number);
+            return m_pools->cells.At(number);
+        }
+        //! A bucket is the number of its chain's first cell.
+        static constexpr size_t BUCKET_BYTES{sizeof(uint32_t)};
+        class iterator
+        {
+        public:
+            iterator() = default;
+            iterator(const Map* map, size_t bucket, CellHead* cell) : m_map{map}, m_bucket{bucket}, m_cell{cell} {}
+            Node& operator*() const { return m_cell->node; }
+            Node* operator->() const { return &m_cell->node; }
+            bool operator==(const iterator& other) const { return m_cell == other.m_cell; }
+            //! The bucket the iterator is in.
+            size_t bucket() const { return m_bucket; }
+            iterator& operator++()
+            {
+                m_cell = m_map->CellAt(m_cell->chain);
+                while (!m_cell && ++m_bucket < m_map->m_bucket_count) m_cell = m_map->CellAt(m_map->m_buckets[m_bucket]);
+                return *this;
+            }
+
+        private:
+            friend class Map;
+            const Map* m_map{nullptr};
+            size_t m_bucket{0};
+            CellHead* m_cell{nullptr};
+        };
+
+        Map() = default;
+        Map(const Map&) = delete;
+        Map& operator=(const Map&) = delete;
+        //! The cells' memory goes back with the pools; a coin's script may hold memory of its own.
+        ~Map()
+        {
+            for (size_t b{0}; b < m_bucket_count; ++b) {
+                for (CellHead* cell{CellAt(m_buckets[b])}; cell;) {
+                    CellHead* next{CellAt(cell->chain)};
+                    if (!cell->node.second.spent_cell) std::destroy_at(static_cast<Cell*>(cell));
+                    cell = next;
+                }
+            }
+        }
+        //! The pools the map's cells come from and the store's key hash, set before its first insertion.
+        void Use(Pools& pools, const SaltedCoinsCacheHasher& hasher)
+        {
+            m_pools = &pools;
+            m_hasher = &hasher;
+        }
+
+        size_t size() const { return m_size; }
+        size_t bucket_count() const { return m_bucket_count; }
+        iterator end() const { return {}; }
+        iterator begin() const
+        {
+            for (size_t b{0}; b < m_bucket_count; ++b) {
+                if (m_buckets[b]) return {this, b, CellAt(m_buckets[b])};
+            }
+            return {};
+        }
+        //! Ask for every item's bucket, then every chain's first node, before the first probe waits for one: every
+        //! line of the node's cell, its link and key first and the rest of the entry at the end. A line asked for
+        //! twice costs nothing.
+        void PrefetchAll(std::span<const uint64_t> hashes, std::span<const uint32_t> items) const
+        {
+            if (m_bucket_count == 0) return;
+            for (const uint32_t i : items) Ahead(&m_buckets[hashes[i] & (m_bucket_count - 1)]);
+            for (const uint32_t i : items) AheadCell(CellAt(m_buckets[hashes[i] & (m_bucket_count - 1)]));
+        }
+        //! A walk of the whole map asks, at each bucket, for the first cell of the bucket WALK_AHEAD further on:
+        //! every line of it, as PrefetchAll() does. A walk otherwise waits for each node in turn.
+        static constexpr size_t WALK_AHEAD{8};
+        void PrefetchAhead(size_t bucket) const
+        {
+            const size_t b{bucket + WALK_AHEAD};
+            if (b < m_bucket_count) AheadCell(CellAt(m_buckets[b]));
+        }
+        //! Every line of a cell, if there is one.
+        static void AheadCell(const CellHead* cell)
+        {
+            if (!cell) return;
+            const char* const first{reinterpret_cast<const char*>(cell)};
+            Ahead(first);
+            Ahead(first + LINE_BYTES);
+            Ahead(first + sizeof(Cell) - 1);
+        }
+        //! The lines of the cell a node lies in, for a caller that will visit the node soon.
+        static void PrefetchNode(const Node* node)
+        {
+            const char* const first{reinterpret_cast<const char*>(node) - NODE_OFFSET};
+            Ahead(first);
+            Ahead(first + LINE_BYTES);
+        }
+        iterator find(const COutPoint& key) const { return find(key, (*m_hasher)(key)); }
+        iterator find(const COutPoint& key, uint64_t hash) const
+        {
+            if (m_bucket_count == 0) return {};
+            const size_t bucket{static_cast<size_t>(hash) & (m_bucket_count - 1)};
+            for (CellHead* cell{CellAt(m_buckets[bucket])}; cell; cell = CellAt(cell->chain)) {
+                if (cell->node.first == key) return {this, bucket, cell};
+            }
+            return {};
+        }
+        std::pair<iterator, bool> try_emplace(const COutPoint& key) { return try_emplace(key, (*m_hasher)(key)); }
+        std::pair<iterator, bool> try_emplace(const COutPoint& key, uint64_t hash)
+        {
+            if (const iterator it{find(key, hash)}; it != end()) return {it, false};
+            if (m_size == m_bucket_count) Rebucket(m_bucket_count == 0 ? MIN_BUCKETS : m_bucket_count * 2);
+            const size_t bucket{static_cast<size_t>(hash) & (m_bucket_count - 1)};
+            const uint32_t number{Take(m_pools->cells, m_cell_slab)};
+            Cell* const cell{::new (m_pools->cells.At(number)) Cell{{m_buckets[bucket], Node(std::piecewise_construct, std::forward_as_tuple(key), std::tuple<>())}, {}}};
+            m_buckets[bucket] = number;
+            ++m_size;
+            return {iterator{this, bucket, cell}, true};
+        }
+        iterator erase(iterator it)
+        {
+            iterator next{it};
+            ++next;
+            Free(Relink(it.m_bucket, it.m_cell, it.m_cell->chain), it.m_cell);
+            --m_size;
+            return next;
+        }
+        //! Whether a spent entry moving into a spent cell saves memory. The pools keep what they carved, so spent
+        //! cells carved anew while many freed cells wait would hold memory beside them, which the store's usage
+        //! does not count: it moves where a freed spent cell waits, or no more than a chunk of freed cells does.
+        bool ShrinkSaves() const { return m_spent_slab.free != 0 || m_cell_slab.freed <= CellPool<Cell>::CHUNK; }
+        //! The entry, spent and without a coin to keep, moves into a spent cell in the chain's place of its cell.
+        //! Nothing may hold the old cell: no run is in flight (the store's writes assert it).
+        iterator shrink(iterator it)
+        {
+            CellHead* const old{it.m_cell};
+            Assume(old->node.second.spent_cell == 0 && static_cast<Cell*>(old)->coin.IsSpent() && static_cast<Cell*>(old)->coin.DynamicMemoryUsage() == 0);
+            const uint32_t number{Take(m_pools->spent, m_spent_slab)};
+            SpentCell* const cell{::new (m_pools->spent.At(number)) SpentCell{old->chain, old->node}};
+            cell->node.second.spent_cell = 1;
+            Free(Relink(it.m_bucket, old, number), old);
+            return {this, it.m_bucket, cell};
+        }
+        //! The entry of a spent cell moves into a cell, its coin spent, for a coin to be written into it.
+        iterator grow(iterator it)
+        {
+            CellHead* const old{it.m_cell};
+            Assume(old->node.second.spent_cell != 0);
+            const uint32_t number{Take(m_pools->cells, m_cell_slab)};
+            Cell* const cell{::new (m_pools->cells.At(number)) Cell{{old->chain, old->node}, {}}};
+            cell->node.second.spent_cell = 0;
+            Free(Relink(it.m_bucket, old, number), old);
+            return {this, it.m_bucket, cell};
+        }
+        //! Only rehash(0) of an empty map is used: the bucket array goes back.
+        void rehash(size_t)
+        {
+            Assume(m_size == 0);
+            m_buckets.reset();
+            m_bucket_count = 0;
+        }
+
+    private:
+        static constexpr size_t MIN_BUCKETS{16};
+        //! A hint only: without the builtin the probe waits for its memory.
+        static void Ahead(const void* p)
+        {
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(p);
+#else
+            (void)p;
+#endif
+        }
+        //! The cells of one pool the map holds: those it freed, in a list linked by their first word (and how
+        //! many), and what is left of the last chunk it took, not touched yet.
+        struct Slab {
+            uint32_t free{0};
+            uint32_t freed{0};
+            uint32_t fresh{0};
+            uint32_t left{0};
+        };
+        //! A cell's number: the cell freed last, with the one freed before it asked for, as a run of insertions
+        //! takes it next; else the next of the chunk; else the first of a new chunk.
+        template <typename Pool>
+        static uint32_t Take(Pool& pool, Slab& slab)
+        {
+            if (const uint32_t number{slab.free}) {
+                std::memcpy(&slab.free, static_cast<const void*>(pool.At(number)), sizeof(slab.free));
+                --slab.freed;
+                if (slab.free) Ahead(pool.At(slab.free));
+                return number;
+            }
+            if (slab.left == 0) {
+                slab.fresh = pool.Chunk();
+                slab.left = Pool::CHUNK;
+            }
+            --slab.left;
+            return slab.fresh++;
+        }
+        //! The cell of `number`, unlinked, goes to the list of its slab.
+        void Free(uint32_t number, CellHead* cell)
+        {
+            const bool spent{cell->node.second.spent_cell != 0};
+            // A spent cell holds a link, a key and a word, nothing to destroy.
+            if (!spent) std::destroy_at(static_cast<Cell*>(cell));
+            Slab& slab{spent ? m_spent_slab : m_cell_slab};
+            std::memcpy(static_cast<void*>(cell), &slab.free, sizeof(slab.free));
+            slab.free = number;
+            ++slab.freed;
+        }
+        //! The chain of `bucket` links `to` where it linked `cell`: the cell's number, which the link held.
+        uint32_t Relink(size_t bucket, const CellHead* cell, uint32_t to)
+        {
+            uint32_t* link{&m_buckets[bucket]};
+            while (CellAt(*link) != cell) link = &CellAt(*link)->chain;
+            return std::exchange(*link, to);
+        }
+        void Rebucket(size_t count)
+        {
+            Buckets buckets{nullptr, BucketsDeleter{count * BUCKET_BYTES >= HUGE_PAGE_BYTES}};
+            // An array of a huge page or more (a power of two, so a multiple of it) asks for huge pages.
+            void* array{buckets.get_deleter().hinted ? HintedRegion(count * BUCKET_BYTES) : ::operator new(count * BUCKET_BYTES)};
+            buckets.reset(new (array) uint32_t[count]());
+            for (size_t b{0}; b < m_bucket_count; ++b) {
+                for (uint32_t number{m_buckets[b]}; number;) {
+                    CellHead* const cell{CellAt(number)};
+                    const uint32_t next{cell->chain};
+                    const size_t bucket{(*m_hasher)(cell->node.first) & (count - 1)};
+                    cell->chain = buckets[bucket];
+                    buckets[bucket] = number;
+                    number = next;
+                }
+            }
+            m_buckets = std::move(buckets);
+            m_bucket_count = count;
+        }
+
+        struct BucketsDeleter {
+            bool hinted;
+            void operator()(uint32_t* array) const noexcept
+            {
+                if (hinted) {
+                    FreeRegion(array);
+                } else {
+                    ::operator delete(array);
+                }
+            }
+        };
+        using Buckets = std::unique_ptr<uint32_t[], BucketsDeleter>;
+        Buckets m_buckets{nullptr, BucketsDeleter{false}};
+        size_t m_bucket_count{0};
+        size_t m_size{0};
+        Pools* m_pools{nullptr};
+        const SaltedCoinsCacheHasher* m_hasher{nullptr};
+        Slab m_cell_slab;
+        Slab m_spent_slab;
+    };
+    //! What an entry's map node costs, as DynamicMemoryUsage() counts it: the node's own size, not what the
+    //! general allocator would hold for it, since cells are carved back to back from the store's regions
+    //! (CellPool), with no header and no rounding between them.
+    static constexpr int64_t NODE_BYTES{sizeof(Map::Cell)};
+    //! On cache lines of its own: a shard is written by whichever thread holds it, and its neighbours by others.
+    struct alignas(64) Shard {
+        mutable Mutex mutex;
+        //! The mutex is held: for a callable the shard is handed to locked. A lambda's annotation that names its
+        //! parameter's mutex is checked against the wrong argument by some compilers (Apple clang 17).
+        void AssertHeld() const ASSERT_EXCLUSIVE_LOCK(mutex) NO_THREAD_SAFETY_ANALYSIS { AssertLockHeld(mutex); }
+        Map map GUARDED_BY(mutex);
+        //! The shard's share of the tier's totals (see Totals): its dirty entries, and its map's size and
+        //! bucket count as last counted (Resized()).
+        size_t dirty_count GUARDED_BY(mutex){0};
+        size_t entries GUARDED_BY(mutex){0};
+        size_t buckets GUARDED_BY(mutex){0};
+        //! Counts the times a write-out settled entries of this shard, or a flush emptied it: an unlocked
+        //! read of the base that started before the count moved may predate what was written.
+        uint64_t settles GUARDED_BY(mutex){0};
+    };
+    /**
+     * The tier's totals: its memory usage, its entries and its dirty entries. The owner asks for them
+     * for every block it publishes, and every change of an entry moves them. They are kept as sums of
+     * deltas in stripes, a thread adding to the stripe it was dealt and each stripe on a cache line of
+     * its own, so that a query reads the stripes and neither locks nor reads a shard. One stripe means
+     * nothing (what one thread adds another takes away); the sum is the total, exact when no change is
+     * under way.
+     */
+    struct alignas(64) Totals {
+        //! As DynamicMemoryUsage() reports it: the maps' nodes and bucket arrays, and the coins' own memory.
+        std::atomic<int64_t> bytes{0};
+        std::atomic<int64_t> entries{0};
+        std::atomic<int64_t> dirty{0};
+    };
+    static constexpr size_t TOTALS_STRIPES{64};
+    //! The calling thread's stripe.
+    Totals& MyTotals() const;
+    size_t SumTotals(std::atomic<int64_t> Totals::* field) const;
+    //! The memory of a shard's coins grows or shrinks.
+    void AddUsage(Shard& shard, int64_t bytes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    void SubUsage(Shard& shard, size_t bytes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) { AddUsage(shard, -static_cast<int64_t>(bytes)); }
+
+    Shard& ShardFor(const COutPoint& outpoint) const { return m_shards[ShardIndex(outpoint)]; }
+    //! What a dirty entry counts for in the tier's usage, as DynamicMemoryUsage() measures it.
+    static int64_t DirtyBytes(const Entry& entry);
+    //! Take the entry out of its shard's counts, before a change of it.
+    void Detach(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! Count a detached entry as its state calls for.
+    void Attach(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    using State = coins_entry::State;
+    using Event = coins_entry::Event;
+    //! Whether the entry is spent: in a spent cell, or with its coin spent.
+    //! The coin of an entry in a cell, never of one in a spent cell, which has none: the entry is its node's,
+    //! the node its cell's (Map::Cell).
+    static const StoredCoin& Stored(const Entry& entry)
+    {
+        Assume(!entry.spent_cell);
+        const std::byte* const node{reinterpret_cast<const std::byte*>(&entry) - offsetof(Node, second)};
+        return static_cast<const Map::Cell*>(std::launder(reinterpret_cast<const Map::CellHead*>(node - offsetof(Map::CellHead, node))))->coin;
+    }
+    static StoredCoin& Stored(Entry& entry) { return const_cast<StoredCoin&>(Stored(std::as_const(entry))); }
+    static bool SpentEntry(const Entry& entry) { return entry.spent_cell || Stored(entry).IsSpent(); }
+    //! The memory of the entry's coin beside its cell (none in a spent cell).
+    static size_t CoinUsage(const Entry& entry) { return entry.spent_cell ? 0 : Stored(entry).DynamicMemoryUsage(); }
+    //! The entry's coin as a Coin (empty where the coin is spent). Not of an entry in a spent cell.
+    static Coin CoinOf(const Node& node) { return Stored(node.second).ToCoin(node.second.height); }
+    //! The entry's state: its flags, and whether its coin is spent.
+    static State StateOf(const Entry& entry)
+    {
+        using namespace coins_entry;
+        return static_cast<State>((entry.dirty ? DIRTY : 0) | (entry.fresh ? FRESH : 0) | (entry.collected ? COLLECTED : 0) | (SpentEntry(entry) ? SPENT : 0));
+    }
+    //! Put the entry in the state `to`, which the machine answered and which the entry's coin agrees
+    //! with. An event the machine refuses is a defect of the store's logic, and stops the node here.
+    static void Enter(Entry& entry, State to)
+    {
+        using namespace coins_entry;
+        Assert(to != REFUSED);
+        Assert(static_cast<bool>(to & SPENT) == SpentEntry(entry));
+        entry.dirty = (to & DIRTY) != 0;
+        entry.fresh = (to & FRESH) != 0;
+        entry.collected = (to & COLLECTED) != 0;
+    }
+    //! `event` happened to the entry, which was in `from` before and has its coin as the event leaves it. With
+    //! the entry out of its shard's counts where the event changes how it is counted (Detach()).
+    static void Transit(Entry& entry, State from, Event event) { Enter(entry, coins_entry::Next(from, event)); }
+    //! The same for an event that leaves the entry's coin spent or unspent as it was.
+    static void Transit(Entry& entry, Event event) { Transit(entry, StateOf(entry), event); }
+    //! Collect the shard's dirty entries into `writes` and `nodes` until `size`, about what the collected
+    //! changes come to in a database batch, reaches `limit`.
+    void CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, uint64_t& size, std::vector<CoinWrite>& writes, std::vector<Node*>& nodes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! A collected entry's value is in the database: clean (erased when spent), unless changed since.
+    void SettleNode(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! What a lookup has of an entry it found, with the shard held: a copy of the coin, if there is one.
+    static std::optional<Coin> SeenCoin(const Node& node);
+    /**
+     * Visit the shards of `count` items, `key(i)` being item i's outpoint: `work(shard, items, hashes)` runs
+     * once for every shard that has any, with its lock held, the buckets and nodes of its items asked for
+     * ahead, the indices of its items in their order and every item's key hash. The walk passes over a
+     * shard another thread holds, coming back for those at the end: there is no order between shards to keep.
+     */
+    template <typename Key, typename Work>
+    void VisitShards(size_t count, Key key, Work work) const;
+    //! Erase an entry, keeping the shard's counts right.
+    void EraseEntry(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! Write a coin made at `made` into an entry, inserted just now (the map's growth is counted here) or there
+    //! before: out of its shard's counts and into a cell where it was there, then `assign(coin)` writes the coin
+    //! and answers the event, and the entry is counted again as its state calls for.
+    template <typename Assign>
+    void Refile(Shard& shard, Map::iterator it, bool inserted, int made, Assign assign) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! Erase an entry that is out of its shard's counts and whose coin's usage is taken off the books already.
+    void EraseDetached(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    struct Wipe;
+    struct WipeWorker;
+    //! A flush's worker: takes its shards from the highest down, and writes what it took out of them.
+    void RunWipeWorker(Wipe& wipe, WipeWorker& worker) NO_THREAD_SAFETY_ANALYSIS;
+    //! Take the shard's entries out of it, its changes into the worker's batch in the order of their
+    //! keys. Returns what the shard's changes come to as a database batch.
+    uint64_t WipeShard(Shard& shard, WipeWorker& worker) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! Write the worker's batch and unlock the shards it emptied: their changes are in the database.
+    void WriteWipeBatch(const Wipe& wipe, WipeWorker& worker) NO_THREAD_SAFETY_ANALYSIS;
+    //! The map's size or bucket count may have changed: count the difference into the totals.
+    void Resized(Shard& shard) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! The create of one entry with the shard held: ApplyConfirmed()'s and AddCoin()'s. The entry is the
+    //! outpoint's, `inserted` if it was not there before. A create over a coin it may not overwrite never comes
+    //! here: ApplyConfirmed() reports it as a conflict instead, and AddCoin() throws.
+    void CreateLocked(Shard& shard, Map::iterator it, bool inserted, Coin&& coin, const CScript* script, bool possible_overwrite) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! The spend of an entry, its coin moved to `moveto` where given.
+    void SpendLocked(Shard& shard, Map::iterator it, Coin* moveto = nullptr) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+
+    //! The salted hash of an outpoint, one salt for all of a store's shards: a batch hashes its keys before it
+    //! takes a shard.
+    const SaltedCoinsCacheHasher m_key_hasher;
+    //! The memory of the shards' cells, which outlives their maps.
+    Map::Pools m_pools;
+    mutable std::vector<Shard> m_shards;
+    mutable std::array<Totals, TOTALS_STRIPES> m_totals;
+    mutable uint256 m_tier_block_hash;
+    uint256 m_written_head;
+    bool m_run_in_flight{false};
+    //! A flush lost changes to a failed write (Flush()). The run it began never ends.
+    bool m_flush_failed{false};
+
+    //! See SetBaseWrites().
+    uint64_t m_batch_bytes{DEFAULT_DB_CACHE_BATCH};
+    bool m_base_concurrent{false};
+    //! See SetFlushHelpers().
+    std::shared_ptr<ThreadPool> m_flush_helpers;
+};
+
+#endif // BITCOIN_COINSSTORE_H

@@ -304,6 +304,10 @@ private:
     const FlatFileSeq m_block_file_seq;
     const FlatFileSeq m_undo_file_seq;
 
+    //! Read a block's bytes (or the part of them) into the buffer `buffer_for` returns for their number.
+    util::Expected<void, ReadRawError> ReadRawBlockInto(const FlatFilePos& pos, std::optional<std::pair<size_t, size_t>> block_part,
+                                                        const std::function<std::span<std::byte>(size_t)>& buffer_for) const;
+
 protected:
     std::vector<CBlockFileInfo> m_blockfile_info;
 

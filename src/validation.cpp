@@ -2410,9 +2410,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
 /**
  * Whether a block with hash `block_hash` at `height` on top of `prev` is
  * checked for BIP30. Decided from the header chain alone, so that the
- * connection itself needs no block index.
+ * connection itself needs no block index. With `bip30_off` (test only,
+ * CChainParams::Bip30Off()) no block below BIP34_IMPLIES_BIP30_LIMIT is checked, as
+ * on mainnet from BIP34's height on.
  */
-static bool EnforceBIP30(const uint256& block_hash, int height, const CBlockIndex* prev, const Consensus::Params& params)
+static bool EnforceBIP30(const uint256& block_hash, int height, const CBlockIndex* prev, const Consensus::Params& params, bool bip30_off)
 {
     // The genesis block's transactions are not connected.
     if (!prev) return false;
@@ -2487,6 +2489,8 @@ static bool EnforceBIP30(const uint256& block_hash, int height, const CBlockInde
     const CBlockIndex* pindexBIP34height = prev->GetAncestor(params.BIP34Height);
     //Only continue to enforce if we're below BIP34 activation height or the block hash at that height doesn't correspond.
     fEnforceBIP30 = fEnforceBIP30 && (!pindexBIP34height || !(pindexBIP34height->GetBlockHash() == params.BIP34Hash));
+    // Under -test=bip30_off as above BIP34 on mainnet.
+    fEnforceBIP30 = fEnforceBIP30 && !bip30_off;
 
     // TODO: Remove BIP30 checking from block height 1,983,702 on, once we have a
     // consensus change that ensures coinbases at those heights cannot
@@ -2509,7 +2513,7 @@ BlockValidationContext ChainstateManager::MakeBlockValidationContext(const uint2
         .prev_block_hash = prev ? prev->GetBlockHash() : uint256{},
         .height = prev ? prev->nHeight + 1 : 0,
         .prev_median_time_past = prev ? prev->GetMedianTimePast() : 0,
-        .enforce_bip30 = EnforceBIP30(block_hash, prev ? prev->nHeight + 1 : 0, prev, GetConsensus()),
+        .enforce_bip30 = EnforceBIP30(block_hash, prev ? prev->nHeight + 1 : 0, prev, GetConsensus(), GetParams().Bip30Off()),
         // Callable without cs_main, see BlockValidationContext::median_time_past_at.
         .median_time_past_at = [prev](int height) { return Assert(Assert(prev)->GetAncestor(height))->GetMedianTimePast(); },
     };

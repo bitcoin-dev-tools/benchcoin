@@ -14,7 +14,6 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
-#include <unordered_map>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -361,7 +360,7 @@ void CoinsStore::CreateLocked(Shard& shard, Map::iterator it, bool inserted, Coi
     });
 }
 
-uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, ConfirmedReport* report, const std::function<const Coin*(const COutPoint&)>& base_coin)
+uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, ConfirmedReport* report)
 {
     // No run is in flight: a run writes the tier as of its head, and a change made beside it would be written
     // under a head that does not have it. The chainstate lands a run before it commits (SettleWriteOut()).
@@ -403,10 +402,10 @@ uint32_t CoinsStore::ApplyConfirmed(std::vector<Change>&& changes, ConfirmedRepo
             CreateLocked(shard, it, inserted, std::move(*change.coin), change.script, change.possible_overwrite);
         }
     });
-    // Coins the tier no longer holds (dropped since the block read them): from the base, then spent.
+    // Coins the tier does not hold (read without keeping them, or dropped since the block read them): from the
+    // base, then spent.
     for (const Change* change : misses) {
-        const Coin* const given{base_coin ? base_coin(*change->outpoint) : nullptr};
-        const std::optional<Coin> coin{given ? std::optional<Coin>{*given} : CoinsStore::GetCoin(*change->outpoint)};
+        const std::optional<Coin> coin{change->base ? std::optional<Coin>{*change->base} : CoinsStore::GetCoin(*change->outpoint)};
         if (!coin || (change->known_coin && !IsCoin(coin->nHeight, coin->fCoinBase, *change->coin))) {
             conflict(change->outpoint);
             continue;
@@ -1029,14 +1028,9 @@ void CoinsStore::SanityCheck() const
 // ---------------------------------------------------------------------------------------------------------
 // BlockApplyView
 
-BlockApplyView::BlockApplyView(CoinsStore& store, util::NotNullSharedPtr<ThreadPool> thread_pool, bool deterministic)
-    : CoinsViewOverlay(&store, std::move(thread_pool), deterministic), m_store{store}
+BlockApplyView::BlockApplyView(CoinsStore& store, util::NotNullSharedPtr<ThreadPool>, bool deterministic)
+    : CCoinsViewCache(&store, deterministic), m_store{store}
 {
-}
-
-BlockApplyView::~BlockApplyView()
-{
-    StopFetching(); // the prefetch workers read the view
 }
 
 void CoinsStore::FetchInto(std::span<const COutPoint> outpoints, std::span<const uint32_t> which, std::vector<Coin>& coins, std::vector<uint8_t>& found) const
@@ -1086,7 +1080,7 @@ bool BlockApplyView::SpendCoin(const COutPoint& outpoint, Coin* moveto)
 {
     Coin local;
     Coin& spent{moveto ? *moveto : local};
-    if (!CoinsViewOverlay::SpendCoin(outpoint, &spent)) return false;
+    if (!CCoinsViewCache::SpendCoin(outpoint, &spent)) return false;
     // What the view keeps of a coin the base had is the spend. It keeps with it which coin that was, for
     // the store to compare at the apply (CoinsStore::Change::known_coin).
     if (const auto it{cacheCoins.find(outpoint)}; it != cacheCoins.end()) {
@@ -1098,9 +1092,9 @@ bool BlockApplyView::SpendCoin(const COutPoint& outpoint, Coin* moveto)
 
 bool BlockApplyView::HaveAnyOutput(std::span<const CTransactionRef> txs) const
 {
-    // A block connected alone reads through its prefetch, and a block that is past its first transaction
-    // reads its own outputs in the overlay: one by one.
-    if (!m_overlay || m_own_limit != 0) return CoinsViewOverlay::HaveAnyOutput(txs);
+    // A view without the window's outputs (connected on the view, as tests and benchmarks do), and a block that
+    // is past its first transaction, which reads its own outputs in the overlay: one by one.
+    if (!m_overlay || m_own_limit != 0) return CCoinsViewCache::HaveAnyOutput(txs);
     std::vector<uint8_t> named;
     m_overlay->NamedIds(txs, m_height, named);
     std::vector<COutPoint> outpoints;
@@ -1126,48 +1120,6 @@ bool BlockApplyView::HaveAnyOutput(std::span<const CTransactionRef> txs) const
     return false;
 }
 
-void BlockApplyView::CommitAlone(const CBlock& block, const CBlockUndo& undo)
-{
-    std::vector<CoinsStore::Change> changes;
-    changes.reserve(m_dirty_count);
-    const uint32_t own_height{static_cast<uint32_t>(m_height)};
-    for (auto& [outpoint, entry] : cacheCoins) {
-        if (!entry.IsDirty()) continue;
-        // A dirty spent entry is the spend of a coin the base had (a fresh one spent is erased from the view
-        // instead); a dirty unspent entry is a create, which overwrote a coin the base had unless fresh.
-        // The coin spent is known by its height (SpendCoin()), unless it is one the block made itself over
-        // a coin of the base: the store then holds what was there before.
-        const bool known_coin{entry.coin.IsSpent() && entry.coin.nHeight != own_height};
-        // Only a coinbase may overwrite an unspent coin (the chain's two BIP30 duplicates): a transaction
-        // that creates over one repeats an earlier transaction whose inputs are spent, and its block is
-        // invalid. The rule relies on BIP30 or BIP34 keeping such a block out: with neither
-        // (-test=bip30_off on a chain where BIP34 is not active yet) a block that spends an output and
-        // makes it again with a repeated transaction is not handled.
-        const bool may_overwrite{!entry.IsFresh() && !entry.coin.IsSpent() && entry.coin.IsCoinBase()};
-        // The entry itself: the store takes the coin from where it is, and the view is emptied after.
-        changes.push_back({.outpoint = &outpoint, .coin = &entry.coin, .possible_overwrite = may_overwrite, .known_coin = known_coin});
-    }
-    // The coins the block spent, by outpoint, made only once a spend misses the store.
-    std::unordered_map<COutPoint, const Coin*, SaltedOutpointHasher> spent;
-    const auto base_coin{[&](const COutPoint& outpoint) -> const Coin* {
-        if (spent.empty() && undo.vtxundo.size() + 1 == block.vtx.size()) {
-            for (size_t i{1}; i < block.vtx.size(); ++i) {
-                const CTransaction& tx{*block.vtx[i]};
-                const CTxUndo& tx_undo{undo.vtxundo[i - 1]};
-                if (tx_undo.vprevout.size() != tx.vin.size()) continue;
-                for (size_t j{0}; j < tx.vin.size(); ++j) spent.emplace(tx.vin[j].prevout, &tx_undo.vprevout[j]);
-            }
-        }
-        const auto it{spent.find(outpoint)};
-        return it == spent.end() ? nullptr : it->second;
-    }};
-    // Nothing changes the store beside the block: what it read is what it changes.
-    Assert(m_store.ApplyConfirmed(std::move(changes), /*report=*/nullptr, base_coin) == 0);
-    // The store has taken the entries' coins: the view is emptied here, as a window block's is, and not by the
-    // reset that follows the block's publication.
-    ChangesCommitted();
-}
-
 void BlockApplyView::ChangesCommitted()
 {
     const size_t entries{cacheCoins.size()};
@@ -1184,12 +1136,11 @@ void BlockApplyView::ChangesCommitted()
 
 void BlockApplyView::ConfirmCommitted()
 {
-    StopFetching(); // the prefetch workers read the view
     m_store.SetBestBlock(GetBestBlock());
     Reset();
 }
 
-std::optional<Coin> BlockApplyView::ReadBase(const COutPoint& outpoint) const
+std::optional<Coin> BlockApplyView::FetchCoinFromBase(const COutPoint& outpoint) const
 {
     // An outpoint an unpublished window block made is the window's to answer.
     if (m_overlay) {
@@ -1215,23 +1166,22 @@ const Coin* BlockApplyView::InputCoin(const COutPoint& outpoint) const
 const Coin& BlockApplyView::AccessCoin(const COutPoint& outpoint) const
 {
     if (const Coin* coin{InputCoin(outpoint)}) return *coin;
-    return CoinsViewOverlay::AccessCoin(outpoint);
+    return CCoinsViewCache::AccessCoin(outpoint);
 }
 
 bool BlockApplyView::HaveCoin(const COutPoint& outpoint) const
 {
     if (const Coin* coin{InputCoin(outpoint)}) return !coin->IsSpent();
-    return CoinsViewOverlay::HaveCoin(outpoint);
+    return CCoinsViewCache::HaveCoin(outpoint);
 }
 
 void BlockApplyView::Reset() noexcept
 {
-    StopFetching(); // the prefetch workers read the view
     m_inputs_tx = nullptr;
     m_inputs_coins = {};
     m_keep_base_reads = false;
     m_overlay = nullptr;
     m_own_limit = 0;
     m_height = -1;
-    CoinsViewOverlay::Reset();
+    CCoinsViewCache::Reset();
 }

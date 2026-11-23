@@ -269,14 +269,14 @@ BOOST_AUTO_TEST_CASE(block_apply_view_connects_a_block_as_a_cache_does)
     view.Release();
     BOOST_CHECK_EQUAL(store.GetCacheSize(), 0U);
 
-    // At the tip, committed alone.
+    // On the view, committed alone.
     view.SetHeight(2);
     view.SetBestBlock(prev);
     BlockValidationState state;
     ConnectBlockResult result;
     BOOST_REQUIRE_MESSAGE(chain.Connect(block, ctx, view, state, result), state.ToString());
     CheckSameUndo(result.undo, cache_result.undo);
-    view.CommitAlone(block, result.undo);
+    CommitConnectedBlock(view, block, result.undo, 2);
     view.ConfirmCommitted();
     store.SanityCheck();
 

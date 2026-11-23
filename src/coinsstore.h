@@ -11,7 +11,6 @@
 #include <crypto/common.h>
 #include <kernel/caches.h>
 #include <memusage.h>
-#include <undo.h>
 #include <primitives/transaction.h>
 #include <sync.h>
 #include <uint256.h>
@@ -26,7 +25,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <new>
 #include <optional>
@@ -319,6 +317,10 @@ public:
         bool known_coin{false};
         //! For a create: the coin's script, where `coin` holds all but it.
         const CScript* script{nullptr};
+        //! For a spend of a coin the tier does not hold: the coin the database holds under the outpoint, as
+        //! the block read it, which nothing has changed since (from the block's undo data). Without it the
+        //! database is read.
+        const Coin* base{nullptr};
     };
     /**
      * The shard of an outpoint, by the leading bytes of its txid as the database's key begins with them:
@@ -343,10 +345,7 @@ public:
     //! the conflicts: a spend whose coin is not there, or is another, and a create over a coin it may not
     //! overwrite. A change that is a conflict is not made, the others are; `report` names them, so that the
     //! caller can take the others back (with the inverse changes, as a disconnected block's).
-    //! A spend of a coin the tier does not hold takes the coin from `base_coin` where it gives one: the coin
-    //! the database holds under the outpoint, as the block read it, which nothing has changed since (a block
-    //! connected alone, from its undo data); else from a read of the database.
-    uint32_t ApplyConfirmed(std::vector<Change>&& changes, ConfirmedReport* report = nullptr, const std::function<const Coin*(const COutPoint&)>& base_coin = {});
+    uint32_t ApplyConfirmed(std::vector<Change>&& changes, ConfirmedReport* report = nullptr);
     size_t ShardCount() const { return m_shards.size(); }
     //! The database's coin under `outpoint`, whatever the tier holds.
     std::optional<Coin> BaseCoin(const COutPoint& outpoint) const { return base->GetCoin(outpoint); }
@@ -973,25 +972,26 @@ public:
 };
 
 /**
- * The view a block is connected into: a CoinsViewOverlay (prefetch and the block's own changes for the
+ * The view a block is connected into: a cache over the store (the block's own changes for the
  * core's lookups and references) whose changes are committed to the store once the block is valid
  * (CoinsStore::ApplyConfirmed()). A block that fails leaves nothing in the store.
  */
-class BlockApplyView final : public CoinsViewOverlay
+class BlockApplyView final : public CCoinsViewCache
 {
 public:
     BlockApplyView(CoinsStore& store, util::NotNullSharedPtr<ThreadPool> thread_pool, bool deterministic = false);
-    ~BlockApplyView() override;
 
     //! The view's block is at this height: the view is staged with a block. Cleared by the view's reset.
     void SetHeight(int height) { m_height = height; }
     bool InUse() const { return m_height >= 0; }
     //! Whether a coin the view reads from the database stays in the store, clean (CoinsStore::GetCoin()),
     //! so that the commit of its spend does not read the database a second time. For a window block. A block
-    //! at the tip reads without it: one that fails leaves none of its inputs in the cache.
+    //! connected alone reads without it: one that fails leaves none of its inputs in the cache, and the commit
+    //! of one that is valid takes the coin from its undo data.
     //! Set before the block's first lookup; the view's reset clears it.
     void SetKeepBaseReads(bool keep) { m_keep_base_reads = keep; }
-    //! A window block's reads that the view does not hold look in the window's outputs before the store.
+    bool KeepsBaseReads() const { return m_keep_base_reads; }
+    //! A block's reads that the view does not hold look in the window's outputs before the store.
     //! Cleared by the view's reset.
     void SetOverlay(const WindowCoinSource* overlay) { m_overlay = overlay; }
 
@@ -1021,18 +1021,27 @@ public:
     //! Give the view back: the block's changes are dropped.
     void Release() { Reset(); }
     CoinsStore& Store() const { return m_store; }
-    //! A block connected alone, valid: its changes go into the store as confirmed changes
-    //! (CoinsStore::ApplyConfirmed()), a spend of a coin the store does not hold with the coin `undo` has for it.
-    //! Requires that nothing changed the store since the block's view read it, so that a coin the store
-    //! does not hold now is one it did not hold then.
-    void CommitAlone(const CBlock& block, const CBlockUndo& undo);
     //! A commit made the view's changes in the store: the view is emptied.
     void ChangesCommitted();
     //! The block is committed and published: the store's best block moves to it. The view is reset.
     void ConfirmCommitted();
+    //! One change of a window block, as its commit needs it once the view is emptied: a spend names the
+    //! input's outpoint in the block and the coin spent (`n` its height twice plus the coinbase flag), a
+    //! create the transaction in the block and its output `n`, from which the commit makes the coin. The
+    //! block outlives the commit.
+    struct CommitItem {
+        //! CONFLICT: the commit did not make the change (CoinsStore::ConfirmedReport).
+        static constexpr uint8_t SPEND{1}, OVERWRITE{2}, CONFLICT{4};
+        const void* at;
+        uint32_t n;
+        uint8_t flags;
+        bool Spend() const { return flags & SPEND; }
+        const CTransaction& Tx() const { return *static_cast<const CTransaction*>(at); }
+        COutPoint Outpoint() const { return Spend() ? *static_cast<const COutPoint*>(at) : COutPoint{Tx().GetHash(), n}; }
+    };
 
 protected:
-    std::optional<Coin> ReadBase(const COutPoint& outpoint) const override;
+    std::optional<Coin> FetchCoinFromBase(const COutPoint& outpoint) const override;
     void Reset() noexcept override;
 
 private:

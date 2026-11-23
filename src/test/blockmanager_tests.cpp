@@ -11,6 +11,7 @@
 #include <script/solver.h>
 #include <primitives/block.h>
 #include <util/chaintype.h>
+#include <util/overflow.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
@@ -406,6 +407,106 @@ struct LeftBlockFileSetup : public BasicTestingSetup {
         BOOST_CHECK(blockman.BlockFileUnsynced(first.nFile));
     }
 };
+
+#ifndef WIN32
+//! Undo data written past 4 GiB in its file, across into a new allocation chunk: the chunk is allocated at its own
+//! offset (Preallocate()). At the offset cut to 32 bits it would be allocated near the file's start, where an
+//! allocator that truncates or fills with zeros (Windows, macOS, the fallback) destroys earlier undo data, and the
+//! file would end short of the chunk. The file is sparse: its hole costs no disk where files can have one, which
+//! Windows' files here do not.
+BOOST_FIXTURE_TEST_CASE(blockmanager_undo_past_4gib_allocated_at_its_offset, BasicTestingSetup)
+{
+    const uint256 prev_hash{uint256::ONE};
+    const uint256 hash{uint256{2}};
+    CBlockIndex prev;
+    prev.phashBlock = &prev_hash;
+    CBlockIndex index;
+    index.phashBlock = &hash;
+    KernelNotifications notifications{Assert(m_node.shutdown_request), m_node.exit_status, *Assert(m_node.warnings)};
+    TestBlockManager blockman{*Assert(m_node.shutdown_signal), BlockManager::Options{
+        .chainparams = Params(),
+        .fast_prune = true,
+        .blocks_dir = m_args.GetBlocksDirPath(),
+        .notifications = notifications,
+        .block_tree_db_params = DBParams{
+            .path = m_args.GetDataDirNet() / "blocks" / "index",
+            .cache_bytes = 0,
+        },
+    }};
+    // A block of the file first: the undo write looks at the file's write position.
+    CBlock block;
+    CMutableTransaction tx;
+    tx.vin.emplace_back();
+    tx.vout.emplace_back(1, CScript() << OP_TRUE);
+    block.vtx.push_back(MakeTransactionRef(std::move(tx)));
+    FlatFilePos block_pos{WITH_LOCK(::cs_main, return blockman.AllocateBlockPos(block, /*nHeight=*/1))};
+    BOOST_REQUIRE(!block_pos.IsNull());
+    BOOST_REQUIRE(blockman.WriteBlockAt(block, block_pos));
+    CBlockUndo undo;
+    undo.vtxundo.emplace_back().vprevout.emplace_back(CTxOut{1, CScript() << OP_TRUE}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false);
+    constexpr uint64_t CHUNK{node::UNDOFILE_CHUNK_SIZE};
+    // Just short of a chunk's end past 4 GiB: the undo data crosses into the next chunk.
+    constexpr uint64_t START{(uint64_t{1} << 32) + CHUNK - 8};
+    {
+        LOCK(::cs_main);
+        index.pprev = &prev;
+        index.nHeight = 1;
+        index.nFile = block_pos.nFile;
+        blockman.SetUndoSize(block_pos.nFile, START);
+        BlockValidationState state;
+        BOOST_REQUIRE(blockman.WriteBlockUndo(undo, state, index));
+        BOOST_REQUIRE_EQUAL(index.GetUndoPos().nPos, START + node::STORAGE_HEADER_BYTES);
+    }
+    const uint64_t end{START + node::UNDO_DATA_DISK_OVERHEAD + GetSerializeSize(undo)};
+    const fs::path file{m_args.GetBlocksDirPath() / fs::u8path(strprintf("rev%05u.dat", block_pos.nFile))};
+    BOOST_CHECK_EQUAL(fs::file_size(file), CeilDiv(end, CHUNK) * CHUNK);
+}
+#endif
+
+//! A pruned file's number is never claimed again: the finder moves a write position in the file to a number above
+//! every file's (LeaveCursorFile()) before the file is removed, so a block claimed after the prune is written to a
+//! new file, which the removal of the pruned one leaves alone.
+BOOST_FIXTURE_TEST_CASE(blockmanager_pruned_cursor_file_is_not_claimed_again, BasicTestingSetup)
+{
+    KernelNotifications notifications{Assert(m_node.shutdown_request), m_node.exit_status, *Assert(m_node.warnings)};
+    TestBlockManager blockman{*Assert(m_node.shutdown_signal), BlockManager::Options{
+        .chainparams = Params(),
+        .blocks_dir = m_args.GetBlocksDirPath(),
+        .notifications = notifications,
+        .block_tree_db_params = DBParams{
+            .path = m_args.GetDataDirNet() / "blocks" / "index",
+            .cache_bytes = 0,
+        },
+    }};
+    CMutableTransaction tx;
+    tx.vin.emplace_back();
+    tx.vout.emplace_back(1, CScript() << OP_TRUE);
+    CBlock block;
+    block.vtx.push_back(MakeTransactionRef(std::move(tx)));
+    int pruned;
+    FlatFilePos claimed;
+    {
+        LOCK(::cs_main);
+        const FlatFilePos first{blockman.WriteBlock(block, /*nHeight=*/1)};
+        BOOST_REQUIRE(!first.IsNull());
+        pruned = first.nFile;
+        const int old_max{blockman.MaxBlockfileNum()};
+        // As the finders do: the file is pruned, and the write position in it moves on.
+        blockman.PruneOneBlockFile(pruned);
+        blockman.LeaveCursorFile(pruned);
+        claimed = blockman.AllocateBlockPos(block, /*nHeight=*/2);
+        BOOST_REQUIRE(!claimed.IsNull());
+        BOOST_CHECK_GT(claimed.nFile, old_max);
+    }
+    BOOST_REQUIRE(blockman.WriteBlockAt(block, claimed));
+    blockman.UnlinkPrunedFiles({pruned});
+    BOOST_CHECK(blockman.OpenBlockFile(FlatFilePos{pruned, 0}, /*fReadOnly=*/true).IsNull());
+    DataStream expected;
+    expected << TX_WITH_WITNESS(block);
+    const auto read{blockman.ReadRawBlock(claimed)};
+    BOOST_REQUIRE(read);
+    BOOST_CHECK(std::equal(read->begin(), read->end(), expected.begin(), expected.end()));
+}
 
 //! The write position leaving a block file trims it without a sync: the file stays unsynced until the block index
 //! is written, which syncs every written file first.

@@ -538,6 +538,23 @@ void CoinsStore::VisitShards(size_t count, Key key, Work work) const
     }
 }
 
+void CoinsStore::MayHave(std::span<const COutPoint> outpoints, std::vector<uint8_t>& may) const
+{
+    may.assign(outpoints.size(), 0);
+    const auto outpoint_key{[&](size_t i) -> const COutPoint& { return outpoints[i]; }};
+    VisitShards(outpoints.size(), outpoint_key, [&](Shard& shard, std::span<const uint32_t> items, std::span<const uint64_t> hashes) {
+        shard.AssertHeld();
+        for (const uint32_t i : items) {
+            if (shard.map.find(outpoints[i], hashes[i]) != shard.map.end()) may[i] = 1;
+        }
+    });
+    // With no shard held, as GetCoin() reads the base. A coin the base has may have been spent since: the
+    // caller asks again, one by one.
+    for (size_t i{0}; i < outpoints.size(); ++i) {
+        if (!may[i] && base->HaveCoin(outpoints[i])) may[i] = 1;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Sizes and the write-out
 
@@ -1022,6 +1039,49 @@ BlockApplyView::~BlockApplyView()
     StopFetching(); // the prefetch workers read the view
 }
 
+void CoinsStore::FetchInto(std::span<const COutPoint> outpoints, std::span<const uint32_t> which, std::vector<Coin>& coins, std::vector<uint8_t>& found) const
+{
+    found.assign(outpoints.size(), 0);
+    const auto which_key{[&](size_t k) -> const COutPoint& { return outpoints[which[k]]; }};
+    VisitShards(which.size(), which_key, [&](Shard& shard, std::span<const uint32_t> items, std::span<const uint64_t> hashes) {
+        shard.AssertHeld();
+        for (const uint32_t k : items) {
+            const uint32_t w{which[k]};
+            const auto it{shard.map.find(outpoints[w], hashes[k])};
+            if (it == shard.map.end() || SpentEntry(it->second)) continue;
+            coins[w] = CoinOf(*it);
+            found[w] = 1;
+        }
+    });
+}
+
+void BlockApplyView::ResolveInputs(const CBlock& block, std::vector<Coin>& coins)
+{
+    std::vector<COutPoint> outpoints;
+    std::vector<uint32_t> positions;
+    for (size_t i{1}; i < block.vtx.size(); ++i) {
+        for (const CTxIn& in : block.vtx[i]->vin) {
+            outpoints.push_back(in.prevout);
+            positions.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    coins.assign(outpoints.size(), Coin{});
+    std::vector<uint8_t> decided(outpoints.size(), 0);
+    if (m_overlay) m_overlay->FindInputs(outpoints, positions, m_height, decided, coins);
+    std::vector<uint32_t> rest;
+    for (uint32_t i{0}; i < outpoints.size(); ++i) {
+        if (!decided[i]) rest.push_back(i);
+    }
+    std::vector<uint8_t> found;
+    m_store.FetchInto(outpoints, rest, coins, found);
+    for (const uint32_t i : rest) {
+        if (found[i]) continue;
+        // A window block's read leaves the coin in the tier, clean (SetKeepBaseReads()).
+        std::optional<Coin> coin{m_keep_base_reads ? m_store.GetCoin(outpoints[i]) : m_store.PeekCoin(outpoints[i])};
+        if (coin) coins[i] = std::move(*coin);
+    }
+}
+
 bool BlockApplyView::SpendCoin(const COutPoint& outpoint, Coin* moveto)
 {
     Coin local;
@@ -1034,6 +1094,36 @@ bool BlockApplyView::SpendCoin(const COutPoint& outpoint, Coin* moveto)
         it->second.coin.fCoinBase = spent.fCoinBase;
     }
     return true;
+}
+
+bool BlockApplyView::HaveAnyOutput(std::span<const CTransactionRef> txs) const
+{
+    // A block connected alone reads through its prefetch, and a block that is past its first transaction
+    // reads its own outputs in the overlay: one by one.
+    if (!m_overlay || m_own_limit != 0) return CoinsViewOverlay::HaveAnyOutput(txs);
+    std::vector<uint8_t> named;
+    m_overlay->NamedIds(txs, m_height, named);
+    std::vector<COutPoint> outpoints;
+    for (size_t i{0}; i < txs.size(); ++i) {
+        const CTransaction& tx{*txs[i]};
+        for (uint32_t o{0}; o < tx.vout.size(); ++o) {
+            const COutPoint outpoint{tx.GetHash(), o};
+            if (named[i]) {
+                if (HaveCoin(outpoint)) return true;
+            } else if (const auto it{cacheCoins.find(outpoint)}; it != cacheCoins.end()) {
+                if (!it->second.coin.IsSpent()) return true;
+            } else {
+                outpoints.push_back(outpoint);
+            }
+        }
+    }
+    // What neither the view nor the window has is the store's.
+    std::vector<uint8_t> may;
+    m_store.MayHave(outpoints, may);
+    for (size_t i{0}; i < outpoints.size(); ++i) {
+        if (may[i] && HaveCoin(outpoints[i])) return true;
+    }
+    return false;
 }
 
 void BlockApplyView::CommitAlone(const CBlock& block, const CBlockUndo& undo)
@@ -1101,14 +1191,47 @@ void BlockApplyView::ConfirmCommitted()
 
 std::optional<Coin> BlockApplyView::ReadBase(const COutPoint& outpoint) const
 {
+    // An outpoint an unpublished window block made is the window's to answer.
+    if (m_overlay) {
+        std::optional<Coin> coin;
+        if (m_overlay->FindCoin(outpoint, m_height, m_own_limit, coin)) return coin;
+    }
     // A window block's read leaves the coin in the tier, clean (SetKeepBaseReads()).
     return m_keep_base_reads ? m_store.GetCoin(outpoint) : m_store.PeekCoin(outpoint);
+}
+
+const Coin* BlockApplyView::InputCoin(const COutPoint& outpoint) const
+{
+    if (!m_inputs_tx || m_inputs_tx->vin.empty()) return nullptr;
+    const std::vector<CTxIn>& vin{m_inputs_tx->vin};
+    const auto at{reinterpret_cast<uintptr_t>(&outpoint)};
+    const auto first{reinterpret_cast<uintptr_t>(&vin.front().prevout)};
+    if (at < first) return nullptr;
+    const size_t i{(at - first) / sizeof(CTxIn)};
+    if (i >= vin.size() || &vin[i].prevout != &outpoint) return nullptr;
+    return &m_inputs_coins[i];
+}
+
+const Coin& BlockApplyView::AccessCoin(const COutPoint& outpoint) const
+{
+    if (const Coin* coin{InputCoin(outpoint)}) return *coin;
+    return CoinsViewOverlay::AccessCoin(outpoint);
+}
+
+bool BlockApplyView::HaveCoin(const COutPoint& outpoint) const
+{
+    if (const Coin* coin{InputCoin(outpoint)}) return !coin->IsSpent();
+    return CoinsViewOverlay::HaveCoin(outpoint);
 }
 
 void BlockApplyView::Reset() noexcept
 {
     StopFetching(); // the prefetch workers read the view
+    m_inputs_tx = nullptr;
+    m_inputs_coins = {};
     m_keep_base_reads = false;
+    m_overlay = nullptr;
+    m_own_limit = 0;
     m_height = -1;
     CoinsViewOverlay::Reset();
 }

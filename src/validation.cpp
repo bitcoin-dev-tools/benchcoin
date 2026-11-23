@@ -17,6 +17,7 @@
 #include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
+#include <crypto/siphash.h>
 #include <cuckoocache.h>
 #include <flatfile.h>
 #include <hash.h>
@@ -2536,6 +2537,22 @@ static bool AddBlockSigOps(const CTransaction& tx, const CCoinsViewCache& view, 
     return true;
 }
 
+//! A keyed tag of a transaction id, for the tables of a block's outpoints and of a window's transactions. They are
+//! a block's, which its miner chooses: with a place taken from the id's bytes unkeyed, ids ground to agree in its
+//! bits put every entry in one probe run, and an input that names no coin needs no grinding at all. One random
+//! key for the process; a tag places an entry and decides no outcome.
+static uint64_t TxidTag(const Txid& txid) noexcept
+{
+    static const SipHasher13UJ hasher{FastRandomContext().rand64(), FastRandomContext().rand64()};
+    return hasher.Hash(txid.ToUint256());
+}
+
+//! An outpoint's slot word in those tables: its transaction's tag, the output's index spread over the word.
+static uint64_t OutpointSlot(uint64_t txid_tag, uint32_t n) noexcept
+{
+    return txid_tag ^ (uint64_t{n} * 0x9E3779B97F4A7C15ULL);
+}
+
 /** Apply the effects of this block on the UTXO set represented by coins.
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
@@ -2586,29 +2603,18 @@ bool ConnectBlock(const CBlock& block, const BlockValidationContext& ctx,
 
     // BIP30: no transaction may overwrite one that is not completely spent. Whether the rule
     // applies to this block was decided when the context was built, see EnforceBIP30().
-    if (ctx.enforce_bip30) {
-        for (const auto& tx : block.vtx) {
-            for (size_t o = 0; o < tx->vout.size(); o++) {
-                if (view.HaveCoin(COutPoint(tx->GetHash(), o))) {
-                    state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-BIP30",
-                                  "tried to overwrite transaction");
-                }
-            }
-        }
+    if (ctx.enforce_bip30 && view.HaveAnyOutput(block.vtx)) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-BIP30",
+                      "tried to overwrite transaction");
     }
 
     // Enforce BIP68 (sequence locks)
-    int nLockTimeFlags = 0;
-    if (ctx.deployments.csv) {
-        nLockTimeFlags |= LOCKTIME_VERIFY_SEQUENCE;
-    }
+    const int nLockTimeFlags{ctx.deployments.csv ? static_cast<int>(LOCKTIME_VERIFY_SEQUENCE) : 0};
 
     // Get the script flags for this block
     const script_verify_flags flags{GetBlockScriptFlags(ctx.block_hash, ctx.deployments, ctx.params)};
 
     result.time_forks = SteadyClock::now();
-
-    const bool fScriptChecks{ctx.check_scripts};
 
     CBlockUndo& blockundo{result.undo};
 
@@ -2621,7 +2627,7 @@ bool ConnectBlock(const CBlock& block, const BlockValidationContext& ctx,
     // vector is made, zeroed and freed.
     std::vector<PrecomputedTransactionData> txsdata;
     std::optional<CCheckQueueControl<CScriptCheck>> control;
-    if (check_queue && check_queue->HasThreads() && fScriptChecks) {
+    if (check_queue && check_queue->HasThreads() && ctx.check_scripts) {
         control.emplace(*check_queue);
         txsdata.resize(block.vtx.size());
     }
@@ -2631,72 +2637,107 @@ bool ConnectBlock(const CBlock& block, const BlockValidationContext& ctx,
     int& nInputs{result.num_inputs};
     int64_t& nSigOpsCost{result.sigops_cost};
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
+    // A window block, with the inputs resolved by position: the outpoints the block spent so far, in a table
+    // without a node each, which a later spend of one finds.
+    const bool window{static_cast<bool>(ctx.window_tx)};
+    size_t next_input{0};
+    std::vector<const COutPoint*> spent_table;
+    size_t spent_mask{0};
+    if (window) {
+        spent_mask = std::bit_ceil(std::max<size_t>(16, 2 * ctx.input_coins.size())) - 1;
+        spent_table.assign(spent_mask + 1, nullptr);
+    }
     for (unsigned int i = 0; i < block.vtx.size(); i++)
     {
         if (!state.IsValid()) break;
+        if (ctx.help_point && (i & 63) == 63) ctx.help_point();
         const CTransaction &tx = *(block.vtx[i]);
 
         nInputs += tx.vin.size();
 
-        if (!tx.IsCoinBase()) {
-            CAmount txfee = 0;
-            TxValidationState tx_state;
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, ctx.height, txfee)) {
+        if (i == 0) {
+            // The coinbase (CheckBlock() saw to it), which has legacy sigops only. A window block's outputs are
+            // the window's (WindowOutputs), and never the view's.
+            if (!AddBlockSigOps(tx, view, flags, nSigOpsCost, state)) break;
+            CTxUndo undo_dummy;
+            if (!window) UpdateCoins(tx, view, undo_dummy, ctx.height);
+            continue;
+        }
+        std::span<const Coin> coins{};
+        if (window) {
+            coins = ctx.input_coins.subspan(next_input, tx.vin.size());
+            next_input += tx.vin.size();
+            // Each input is looked for and entered in one walk: CheckBlock() ruled out an outpoint spent twice
+            // in one transaction, and a block that fails here or below is left.
+            bool again{false};
+            for (const CTxIn& in : tx.vin) {
+                size_t at{static_cast<size_t>(OutpointSlot(TxidTag(in.prevout.hash), in.prevout.n)) & spent_mask};
+                for (; spent_table[at]; at = (at + 1) & spent_mask) again |= *spent_table[at] == in.prevout;
+                spent_table[at] = &in.prevout;
+            }
+            if (again) {
+                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-inputs-missingorspent",
+                              "CheckTxInputs: inputs missing/spent in transaction " + tx.GetHash().ToString());
+                break;
+            }
+            ctx.window_tx(i, &tx, coins);
+        }
+        CAmount txfee = 0;
+        TxValidationState tx_state;
+        if (!Consensus::CheckTxInputs(tx, tx_state, view, ctx.height, txfee)) {
+            // Any transaction validation failure in ConnectBlock is a block consensus failure
+            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
+                          tx_state.GetRejectReason(),
+                          tx_state.GetDebugMessage() + " in transaction " + tx.GetHash().ToString());
+            break;
+        }
+        nFees += txfee;
+        if (!MoneyRange(nFees)) {
+            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-accumulated-fee-outofrange",
+                          "accumulated fee in the block out of range");
+            break;
+        }
+
+        // Check that transaction is BIP68 final
+        // BIP68 lock checks (as opposed to nLockTime checks) must
+        // be in ConnectBlock because they require the UTXO set
+        prevheights.resize(tx.vin.size());
+        for (size_t j = 0; j < tx.vin.size(); j++) {
+            prevheights[j] = view.AccessCoin(tx.vin[j].prevout).nHeight;
+        }
+        if (!EvaluateSequenceLocks(ctx.height, ctx.prev_median_time_past, CalculateSequenceLocks(tx, nLockTimeFlags, prevheights, ctx.median_time_past_at))) {
+            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal",
+                          "contains a non-BIP68-final transaction " + tx.GetHash().ToString());
+            break;
+        }
+
+        if (!AddBlockSigOps(tx, view, flags, nSigOpsCost, state)) break;
+
+        std::vector<CScriptCheck> vChecks;
+        PrecomputedTransactionData own_txdata;
+        if (ctx.check_scripts) {
+            TxValidationState script_state;
+            // If CheckInputScripts is called with a pointer to a checks vector, the resulting checks are appended to it. In that case
+            // they need to be added to control which runs them asynchronously. Otherwise, CheckInputScripts runs the checks before returning.
+            // Results are not cached when the block is connected (the cache is still consulted).
+            if (!CheckInputScripts(tx, script_state, view, flags, CheckInputScriptsFor::Block, just_check, just_check,
+                                   control ? txsdata[i] : own_txdata, validation_cache, control ? &vChecks : nullptr)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
-                              tx_state.GetRejectReason(),
-                              tx_state.GetDebugMessage() + " in transaction " + tx.GetHash().ToString());
+                              script_state.GetRejectReason(), script_state.GetDebugMessage());
                 break;
             }
-            nFees += txfee;
-            if (!MoneyRange(nFees)) {
-                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-accumulated-fee-outofrange",
-                              "accumulated fee in the block out of range");
-                break;
-            }
-
-            // Check that transaction is BIP68 final
-            // BIP68 lock checks (as opposed to nLockTime checks) must
-            // be in ConnectBlock because they require the UTXO set
-            prevheights.resize(tx.vin.size());
-            for (size_t j = 0; j < tx.vin.size(); j++) {
-                prevheights[j] = view.AccessCoin(tx.vin[j].prevout).nHeight;
-            }
-            if (!EvaluateSequenceLocks(ctx.height, ctx.prev_median_time_past, CalculateSequenceLocks(tx, nLockTimeFlags, prevheights, ctx.median_time_past_at))) {
-                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal",
-                              "contains a non-BIP68-final transaction " + tx.GetHash().ToString());
-                break;
-            }
-
-            if (!AddBlockSigOps(tx, view, flags, nSigOpsCost, state)) break;
-
-            std::vector<CScriptCheck> vChecks;
-            PrecomputedTransactionData own_txdata;
-            if (fScriptChecks) {
-                const bool fCacheResults = just_check; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-                TxValidationState script_state;
-                // If CheckInputScripts is called with a pointer to a checks vector, the resulting checks are appended to it. In that case
-                // they need to be added to control which runs them asynchronously. Otherwise, CheckInputScripts runs the checks before returning.
-                if (!CheckInputScripts(tx, script_state, view, flags, CheckInputScriptsFor::Block, fCacheResults, fCacheResults,
-                                       control ? txsdata[i] : own_txdata, validation_cache, control ? &vChecks : nullptr)) {
-                    // Any transaction validation failure in ConnectBlock is a block consensus failure
-                    state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
-                                  script_state.GetRejectReason(), script_state.GetDebugMessage());
-                    break;
-                }
-            }
-            if (control) control->Add(std::move(vChecks));
+        }
+        if (control) control->Add(std::move(vChecks));
+        CTxUndo& txundo{blockundo.vtxundo.emplace_back()};
+        if (window) {
+            // The inputs are spent; the outputs are the window's.
+            txundo.vprevout.assign(coins.begin(), coins.end());
         } else {
-            // A coinbase has legacy sigops only.
-            if (!AddBlockSigOps(tx, view, flags, nSigOpsCost, state)) break;
+            UpdateCoins(tx, view, txundo, ctx.height);
         }
-
-        CTxUndo undoDummy;
-        if (i > 0) {
-            blockundo.vtxundo.emplace_back();
-        }
-        UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), ctx.height);
     }
+    if (window) ctx.window_tx(static_cast<uint32_t>(block.vtx.size() - 1), nullptr, {});
     result.time_connected = SteadyClock::now();
 
     const CAmount block_reward{nFees + GetBlockSubsidy(ctx.height, ctx.params)};

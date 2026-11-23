@@ -350,6 +350,14 @@ public:
     size_t ShardCount() const { return m_shards.size(); }
     //! The database's coin under `outpoint`, whatever the tier holds.
     std::optional<Coin> BaseCoin(const COutPoint& outpoint) const { return base->GetCoin(outpoint); }
+    //! The coins the tier holds among the outpoints at the positions `which`, read with one hold of each shard's
+    //! lock: each coin found into `coins` at its position and `found` set there; what is missing or spent is not
+    //! found.
+    void FetchInto(std::span<const COutPoint> outpoints, std::span<const uint32_t> which, std::vector<Coin>& coins, std::vector<uint8_t>& found) const;
+    //! For a check that none of `outpoints` has a coin (BIP30), with one hold of each shard's lock. An
+    //! outpoint with `may` unset has none, as GetCoin() and PeekCoin() would answer: the tier has no entry
+    //! for it and the base no coin. One with `may` set is theirs to answer.
+    void MayHave(std::span<const COutPoint> outpoints, std::vector<uint8_t>& may) const;
 
     //! Drop every clean entry: the tier keeps what the database does not have.
     void DropClean();
@@ -941,6 +949,30 @@ private:
 };
 
 /**
+ * The coins the blocks of a window create before their changes are in the store (the window's outputs
+ * overlay, validation.cpp).
+ */
+class WindowCoinSource
+{
+public:
+    virtual ~WindowCoinSource() = default;
+    //! Whether the window decides `outpoint` for a block at `viewer_height`: an unpublished block below it
+    //! made its transaction, or the viewer's block did in one of its first `own_limit` transactions. `coin`
+    //! is then the output, or empty where the transaction has no such output. An outpoint the window does
+    //! not decide is the store's. The window does not know what its blocks spend: the coin may be one that
+    //! a lower block of the window spent, which the block's commit finds (CoinsStore::ApplyConfirmed()).
+    virtual bool FindCoin(const COutPoint& outpoint, int viewer_height, uint32_t own_limit, std::optional<Coin>& coin) const = 0;
+    //! As FindCoin() for each input, into `coins` by position: `decided` is set where the window decides the
+    //! input, the coin then the output (also one an earlier transaction of the viewer's block makes) or none.
+    virtual void FindInputs(std::span<const COutPoint> outpoints, std::span<const uint32_t> positions, int viewer_height,
+                            std::vector<uint8_t>& decided, std::vector<Coin>& coins) const = 0;
+    //! Which of the transactions' ids an unpublished block below `viewer_height` may make a transaction
+    //! of: `named` is set for those. No output of the others is the window's to decide: FindCoin() would
+    //! answer false for each.
+    virtual void NamedIds(std::span<const CTransactionRef> txs, int viewer_height, std::vector<uint8_t>& named) const = 0;
+};
+
+/**
  * The view a block is connected into: a CoinsViewOverlay (prefetch and the block's own changes for the
  * core's lookups and references) whose changes are committed to the store once the block is valid
  * (CoinsStore::ApplyConfirmed()). A block that fails leaves nothing in the store.
@@ -959,8 +991,32 @@ public:
     //! at the tip reads without it: one that fails leaves none of its inputs in the cache.
     //! Set before the block's first lookup; the view's reset clears it.
     void SetKeepBaseReads(bool keep) { m_keep_base_reads = keep; }
+    //! A window block's reads that the view does not hold look in the window's outputs before the store.
+    //! Cleared by the view's reset.
+    void SetOverlay(const WindowCoinSource* overlay) { m_overlay = overlay; }
+
+    //! The coin of each of the block's inputs by position (the coinbase has none), from the window's outputs,
+    //! the tier or the database; a spent coin where there is none. The view is left as it was.
+    void ResolveInputs(const CBlock& block, std::vector<Coin>& coins);
+    //! The transaction at `position` is being checked (BlockValidationContext::window_tx): the block's outputs
+    //! are not added to the view, and its reads find those of the transactions below in the overlay; a lookup
+    //! of one of the transaction's inputs' outpoints, which the checks make with the input's own `prevout`, is
+    //! answered from `coins`, the coins of its inputs by position. No transaction once all are checked.
+    //! Cleared by the view's reset.
+    void SetTransaction(uint32_t position, const CTransaction* tx, std::span<const Coin> coins)
+    {
+        m_own_limit = position;
+        m_inputs_tx = tx;
+        m_inputs_coins = coins;
+    }
+    const Coin& AccessCoin(const COutPoint& outpoint) const override;
+    bool HaveCoin(const COutPoint& outpoint) const override;
     //! As the cache's, and the spend left in the view keeps the height and the coinbase flag of its coin.
     bool SpendCoin(const COutPoint& outpoint, Coin* moveto = nullptr) override;
+    //! A window block's view, before the block's first transaction, answers for the block at once: the
+    //! window's outputs are asked once for each transaction, the store once for each shard. Only an output
+    //! that one of them may have is asked as the cache asks.
+    bool HaveAnyOutput(std::span<const CTransactionRef> txs) const override;
 
     //! Give the view back: the block's changes are dropped.
     void Release() { Reset(); }
@@ -982,7 +1038,13 @@ protected:
 private:
     CoinsStore& m_store;
     bool m_keep_base_reads{false};
+    const WindowCoinSource* m_overlay{nullptr};
+    uint32_t m_own_limit{0};
     int m_height{-1};
+    const CTransaction* m_inputs_tx{nullptr};
+    std::span<const Coin> m_inputs_coins{};
+    //! The coin SetTransaction() gave for `outpoint` if it is an input's own prevout, by its address.
+    const Coin* InputCoin(const COutPoint& outpoint) const;
 };
 
 #endif // BITCOIN_COINSSTORE_H

@@ -8,6 +8,8 @@
 #include <consensus/amount.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <flatfile.h>
+#include <hash.h>
 #include <logging.h>
 #include <node/blockstorage.h>
 #include <node/kernel_notifications.h>
@@ -27,6 +29,7 @@
 #include <test/util/validation.h>
 #include <tinyformat.h>
 #include <uint256.h>
+#include <undo.h>
 #include <util/check.h>
 #include <util/string.h>
 #include <util/threadpool.h>
@@ -300,6 +303,198 @@ static void CheckReorgAnnouncementOrder(TestChain100Setup& setup, bool periodic_
 BOOST_FIXTURE_TEST_CASE(reorg_announces_readded_transactions_before_connected_blocks, TestChain100Setup)
 {
     CheckReorgAnnouncementOrder(*this);
+}
+
+//! A reorganisation from a branch of `depth` blocks to one of `depth + 1`: the blocks it disconnects are read
+//! before its hold, up to `read_ahead`, and it ends at the longer branch with that branch's coins.
+static void CheckReorgReadAhead(TestChain100Setup& setup, int depth, int read_ahead)
+{
+    ChainstateManager& chainman{*Assert(setup.m_node.chainman)};
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    const CScript long_script{CScript() << OP_TRUE};
+    const CScript short_script{CScript() << OP_2};
+    BlockValidationState state;
+    const auto read_before{[](const CBlock& block) { return strprintf("Disconnecting %s with its block and undo data read before the hold", block.GetHash().ToString()); }};
+
+    // The longer branch first, then set aside: each of its blocks is read before the hold that disconnects it.
+    std::vector<CBlock> long_branch;
+    for (int i{0}; i < depth + 1; ++i) long_branch.push_back(setup.CreateAndProcessBlock({}, long_script));
+    CBlockIndex* const long_first{WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(long_branch.front().GetHash()))};
+    {
+        ASSERT_DEBUG_LOG(read_before(long_branch.back()));
+        ASSERT_DEBUG_LOG(read_before(long_branch.front()));
+        BOOST_REQUIRE(chainstate.InvalidateBlock(state, long_first));
+    }
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), 100);
+    std::vector<CBlock> short_branch;
+    for (int i{0}; i < depth; ++i) short_branch.push_back(setup.CreateAndProcessBlock({}, short_script));
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Tip()->GetBlockHash()), short_branch.back().GetHash());
+
+    // The longer branch back. The step ends with the block that gives the tip more work than it had, the
+    // branch's last, so all of the branch is its to connect.
+    {
+        LOCK(::cs_main);
+        chainstate.ResetBlockFailureFlags(long_first);
+        chainman.RecalculateBestHeader();
+    }
+    bool read_below{false};
+    {
+        ASSERT_DEBUG_LOG(strprintf("Read %d blocks to disconnect ahead of a reorganisation from %s to %s",
+                                   std::min(depth, read_ahead),
+                                   short_branch.back().GetHash().ToString(), long_branch.back().GetHash().ToString()));
+        // What was read is what disconnects the tip and every block down to the lowest one read...
+        ASSERT_DEBUG_LOG(read_before(short_branch.back()));
+        ASSERT_DEBUG_LOG(read_before(short_branch[depth - std::min(depth, read_ahead)]));
+        // ...and not the block below them, which is read under the hold.
+        std::optional<DebugLogHelper> below;
+        if (depth > read_ahead) below.emplace(read_before(short_branch[depth - read_ahead - 1]), [&](const std::string* line) { if (line) read_below = true; return false; });
+        BOOST_REQUIRE(chainstate.ActivateBestChain(state));
+    }
+    BOOST_CHECK(!read_below);
+    setup.m_node.validation_signals->SyncWithValidationInterfaceQueue();
+
+    LOCK(::cs_main);
+    BOOST_REQUIRE_EQUAL(chainstate.m_chain.Tip()->GetBlockHash(), long_branch.back().GetHash());
+    for (const CBlock& block : short_branch) BOOST_CHECK(!chainstate.CoinsTip().HaveCoin(COutPoint{block.vtx[0]->GetHash(), 0}));
+    for (const CBlock& block : long_branch) BOOST_CHECK(chainstate.CoinsTip().HaveCoin(COutPoint{block.vtx[0]->GetHash(), 0}));
+}
+
+BOOST_FIXTURE_TEST_CASE(reorg_reads_its_blocks_before_its_hold, TestChain100Setup)
+{
+    CheckReorgReadAhead(*this, /*depth=*/2, /*read_ahead=*/16);
+}
+
+//! Deeper than what is read ahead: the disconnected blocks past the first 16 are read under the hold.
+BOOST_FIXTURE_TEST_CASE(deep_reorg_reads_the_rest_under_its_hold, TestChain100Setup)
+{
+    CheckReorgReadAhead(*this, /*depth=*/18, /*read_ahead=*/16);
+}
+
+//! A copy of `block` on top of `parent`, another block than it (its time `later` seconds on), not stored.
+static CBlock CopyOn(const ChainstateManager& chainman, CBlock block, const uint256& parent, uint32_t later)
+{
+    block.hashPrevBlock = parent;
+    block.nTime += later;
+    while (!CheckProofOfWork(block.GetHash(), block.nBits, chainman.GetConsensus())) ++block.nNonce;
+    return block;
+}
+
+//! Store a block without connecting it.
+static void StoreOnly(ChainstateManager& chainman, const CBlock& block)
+{
+    LOCK(::cs_main);
+    BlockValidationState state;
+    CBlockIndex* index{nullptr};
+    bool new_block{false};
+    BOOST_REQUIRE(chainman.AcceptBlock(std::make_shared<const CBlock>(block), state, &index, /*fRequested=*/true, /*dbp=*/nullptr, &new_block, /*min_pow_checked=*/true));
+    BOOST_REQUIRE(new_block);
+}
+
+//! A reorganisation's reads are planned for one target, and the target moves while they are read. A block stored
+//! meanwhile on top of the target keeps them (one plan; the block above is read in the step); a better branch
+//! elsewhere plans them again. The block I/O threads are held busy, so that the reads wait in their queue while
+//! the blocks are stored: nothing in the node pauses for the test.
+static void CheckReorgTargetMoves(TestChain100Setup& setup, bool descendant)
+{
+    ChainstateManager& chainman{*Assert(setup.m_node.chainman)};
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    BlockValidationState state;
+    // Templates, connected and set aside for good: the branches are copies of them.
+    std::vector<CBlock> templates;
+    for (int i{0}; i < 4; ++i) templates.push_back(setup.CreateAndProcessBlock({}, CScript() << OP_TRUE));
+    CBlockIndex* const first{WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(templates.front().GetHash()))};
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, first));
+    const uint256 base{WITH_LOCK(::cs_main, return chainstate.m_chain.Tip()->GetBlockHash())};
+    // The chain the reorganisation leaves, connected, and its target, three blocks, stored.
+    std::vector<CBlock> short_branch;
+    for (int i{0}; i < 2; ++i) short_branch.push_back(setup.CreateAndProcessBlock({}, CScript() << OP_2));
+    std::vector<CBlock> long_branch;
+    for (int i{0}; i < 3; ++i) {
+        long_branch.push_back(CopyOn(chainman, templates[i], i ? long_branch.back().GetHash() : base, /*later=*/1));
+        StoreOnly(chainman, long_branch.back());
+    }
+    // What arrives during the reads: a block on top of the target, or a better branch of four on the base.
+    std::vector<CBlock> arriving;
+    if (descendant) {
+        arriving.push_back(CopyOn(chainman, templates[3], long_branch.back().GetHash(), /*later=*/1));
+    } else {
+        for (int i{0}; i < 4; ++i) arriving.push_back(CopyOn(chainman, templates[i], i ? arriving.back().GetHash() : base, /*later=*/2));
+    }
+
+    // The block I/O threads held: the reads queue behind these tasks. The latches are shared, as a task may still
+    // be inside one when this thread is done with it.
+    const auto started{std::make_shared<std::latch>(node::BlockManager::BLOCK_IO_THREADS)};
+    const auto release{std::make_shared<std::latch>(1)};
+    for (int i{0}; i < node::BlockManager::BLOCK_IO_THREADS; ++i) {
+        chainman.m_blockman.RunBlockIO([started, release]() noexcept {
+            started->count_down();
+            release->wait();
+        });
+    }
+    started->wait();
+
+    const auto plan{[&](const CBlock& target) {
+        return strprintf("Read 2 blocks to disconnect ahead of a reorganisation from %s to %s", short_branch.back().GetHash().ToString(), target.GetHash().ToString());
+    }};
+    bool replanned{false};
+    bool activated{false};
+    bool queued{false};
+    {
+        ASSERT_DEBUG_LOG(plan(long_branch.back()));
+        std::optional<DebugLogHelper> again;
+        if (descendant) {
+            again.emplace(plan(arriving.back()), [&](const std::string* line) { if (line) replanned = true; return false; });
+        } else {
+            again.emplace(plan(arriving.back()));
+        }
+        BlockValidationState activate_state;
+        std::thread activation{[&] { activated = chainstate.ActivateBestChain(activate_state); }};
+        const auto deadline{SteadyClock::now() + 60s};
+        while (!(queued = chainman.m_blockman.m_block_io.WorkQueueSize() == 2) && SteadyClock::now() < deadline) UninterruptibleSleep(1ms);
+        if (queued) for (const CBlock& block : arriving) StoreOnly(chainman, block);
+        release->count_down();
+        activation.join();
+    }
+    BOOST_REQUIRE_MESSAGE(queued, "the reorganisation's two reads were not queued");
+    BOOST_CHECK(activated);
+    BOOST_CHECK(!replanned);
+    setup.m_node.validation_signals->SyncWithValidationInterfaceQueue();
+
+    LOCK(::cs_main);
+    BOOST_REQUIRE_EQUAL(chainstate.m_chain.Tip()->GetBlockHash(), arriving.back().GetHash());
+    for (const CBlock& block : short_branch) BOOST_CHECK(!chainstate.CoinsTip().HaveCoin(COutPoint{block.vtx[0]->GetHash(), 0}));
+    for (const CBlock& block : arriving) BOOST_CHECK(chainstate.CoinsTip().HaveCoin(COutPoint{block.vtx[0]->GetHash(), 0}));
+}
+
+BOOST_FIXTURE_TEST_CASE(reorg_reads_kept_for_a_block_on_their_target, TestChain100Setup)
+{
+    CheckReorgTargetMoves(*this, /*descendant=*/true);
+}
+
+BOOST_FIXTURE_TEST_CASE(reorg_reads_planned_again_for_another_branch, TestChain100Setup)
+{
+    CheckReorgTargetMoves(*this, /*descendant=*/false);
+}
+
+//! Undo data read from a position copied under cs_main, with no lock taken, is what the index's read gives;
+//! the hash of another parent does not pass its checksum.
+BOOST_FIXTURE_TEST_CASE(undo_read_from_a_copied_position, TestChain100Setup)
+{
+    ChainstateManager& chainman{*Assert(m_node.chainman)};
+    node::BlockManager& blockman{chainman.m_blockman};
+    const CMutableTransaction tx{CreateValidMempoolTransaction(m_coinbase_txns[0], 0, 1, coinbaseKey, GetScriptForRawPubKey(coinbaseKey.GetPubKey()), 49 * COIN)};
+    CreateAndProcessBlock({tx}, CScript() << OP_TRUE);
+    blockman.SettleUndoWrites();
+    const CBlockIndex* const tip{WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip())};
+    const FlatFilePos pos{WITH_LOCK(::cs_main, return tip->GetUndoPos())};
+    BOOST_REQUIRE(!pos.IsNull());
+
+    CBlockUndo by_index, by_pos, wrong_parent;
+    BOOST_REQUIRE(blockman.ReadBlockUndo(by_index, *tip));
+    BOOST_REQUIRE(blockman.ReadBlockUndo(by_pos, pos, tip->pprev->GetBlockHash()));
+    BOOST_REQUIRE_EQUAL(by_pos.vtxundo.size(), 1U);
+    BOOST_CHECK((HashWriter{} << by_pos).GetHash() == (HashWriter{} << by_index).GetHash());
+    BOOST_CHECK(!blockman.ReadBlockUndo(wrong_parent, pos, tip->GetBlockHash()));
 }
 
 //! Drives a step of the connect window one block at a time, with nothing added to the node: the connect

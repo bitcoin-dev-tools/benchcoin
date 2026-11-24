@@ -1809,8 +1809,8 @@ public:
      * (PeerManagerImpl::SendMessages()).
      *
      * The copy selects whether a step connects a window of blocks, whether a
-     * requested block goes to a receive task, whether the message handler
-     * waits for pending blocks,
+     * requested block goes to a receive task, the rule for a peer's
+     * block requests, whether the message handler waits for pending blocks,
      * whether a getdata or getblocks activates the chain first, and whether a
      * historical activation gives way. Whatever else reads the latch selects
      * nothing between blocks in flight, and reads it afresh:

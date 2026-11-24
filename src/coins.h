@@ -455,13 +455,6 @@ class CCoinsViewCache : public CCoinsViewBacked
 private:
     const bool m_deterministic;
 
-    //! Force a reallocation of the cache map. This is required when downsizing
-    //! the cache because the map's allocator may be hanging onto a lot of
-    //! memory despite having called .clear().
-    //!
-    //! See: https://stackoverflow.com/questions/42114044/how-to-release-unordered-map-memory
-    void ReallocateCache();
-
     /**
      * @note this is marked const, but may actually append to `cacheCoins`, increasing
      * memory usage.
@@ -469,6 +462,13 @@ private:
     CCoinsMap::iterator FetchCoin(const COutPoint &outpoint) const;
 
 protected:
+    //! Force a reallocation of the cache map. This is required when downsizing
+    //! the cache because the map's allocator may be hanging onto a lot of
+    //! memory despite having called .clear().
+    //!
+    //! See: https://stackoverflow.com/questions/42114044/how-to-release-unordered-map-memory
+    void ReallocateCache();
+
     /**
      * Make mutable so that we can "fill the cache" even from Get-methods
      * declared as "const".
@@ -635,11 +635,12 @@ public:
  * m_inputs vector at a time. Workers race to claim inputs, so they may fetch elements in any order. If the fetched
  * index is greater than or equal to the size of m_inputs, no more inputs can be fetched and false is returned.
  *
- * The worker claims the InputToFetch at this index, fetches the coin with base->PeekCoin() and moves it into the
+ * The worker claims the InputToFetch at this index, fetches the coin with ReadBase() and moves it into the
  * InputToFetch object. The ready flag is then set with a release memory order. This allows the ready flag to be
  * used as a memory fence, guaranteeing the coin being written to the object will have happened before another
  * thread tests the flag with an acquire memory order.
- * This assumes all base->PeekCoin() paths are safe for concurrent readers.
+ * This assumes all ReadBase() paths are safe for concurrent readers (base->PeekCoin(), unless a subclass overrides
+ * it), and that what an override reads stays valid until StopFetching().
  *
  * The main thread is the only consumer of the fetched coins. FetchCoinFromBase is called when a coin is requested on
  * the main thread and is not already in the cache. It checks whether the next unconsumed entry in m_inputs has the
@@ -719,15 +720,17 @@ private:
         if (i >= m_inputs.size()) return false;
 
         auto& input{m_inputs[i]};
-        input.coin = base->PeekCoin(input.outpoint);
+        input.coin = ReadBase(input.outpoint);
         // Use release so writing coin above happens before the main thread acquires.
         Assert(!input.ready.test_and_set(std::memory_order_release));
         input.ready.notify_one();
         return true;
     }
 
+protected:
     //! Stop all worker threads and clear fetching data.
-    //! Calling this is idempotent, and may safely be called if not fetching.
+    //! Calling this is idempotent, and may safely be called if not fetching. A subclass whose ReadBase()
+    //! depends on per-block state calls it before that state goes.
     void StopFetching() noexcept
     {
         if (m_futures.empty()) {
@@ -760,14 +763,19 @@ private:
         }
 
         // We will only get here for BIP30 checks, an invalid block, or if the threadpool has not been started.
-        return base->PeekCoin(outpoint);
+        return ReadBase(outpoint);
     }
 
+private:
     /// May have zero workers when input fetching is disabled.
     util::NotNullSharedPtr<ThreadPool> m_thread_pool;
     std::vector<std::future<void>> m_futures{};
 
 protected:
+    //! How a coin is read from the base, by the prefetch workers and by the lookups the prefetch did not
+    //! cover. A subclass may read through a view of the base other than its confirmed state.
+    virtual std::optional<Coin> ReadBase(const COutPoint& outpoint) const { return base->PeekCoin(outpoint); }
+
     //! StopFetching must be called here for two reasons: InputToFetch objects hold references to the
     //! block's outpoints, so they must not outlive the block being connected; and when connecting a
     //! block fails, workers must not keep fetching inputs for the block that was abandoned.

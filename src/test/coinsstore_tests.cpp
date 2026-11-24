@@ -5,7 +5,9 @@
 #include <coins.h>
 #include <coinsstore.h>
 #include <dbwrapper.h>
+#include <kernel/coinstats.h>
 #include <memusage.h>
+#include <node/blockstorage.h>
 #include <primitives/block.h>
 #include <script/script.h>
 #include <test/util/coinsstore.h>
@@ -16,6 +18,7 @@
 #include <util/string.h>
 #include <util/threadpool.h>
 #include <util/byte_units.h>
+#include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -1874,6 +1877,46 @@ BOOST_AUTO_TEST_CASE(cell_numbers_span_regions)
     store.DropClean();
     BOOST_CHECK_EQUAL(store.GetCacheSize(), 0U);
     store.SanityCheck();
+}
+
+//! A write-out run that is not final leaves the database without a best block until a later run closes its marker:
+//! there is then no block whose UTXO set the database holds, and the statistics are not given, for any hash type.
+//! Before the run opens the marker and after the final one closes it, they are.
+BOOST_FIXTURE_TEST_CASE(utxo_stats_refused_while_a_run_marker_is_open, TestChain100Setup)
+{
+    CCoinsViewDB db{MemoryDb("stats"), {}};
+    node::BlockManager& blockman{m_node.chainman->m_blockman};
+    const auto [tip_hash, tip_height]{WITH_LOCK(::cs_main, return std::pair(m_node.chainman->ActiveTip()->GetBlockHash(), m_node.chainman->ActiveHeight()))};
+    const auto write{[&](uint8_t txid, bool final) {
+        std::vector<CoinWrite> writes;
+        writes.push_back({COutPoint{Txid::FromUint256(uint256{txid}), 0}, Coin{CTxOut{CAmount{1000}, CScript{} << OP_TRUE}, 1, /*fCoinBaseIn=*/false}});
+        db.WriteRun(writes, tip_hash, tip_hash, final);
+    }};
+    const auto stats{[&](kernel::CoinStatsHashType type) { return kernel::ComputeUTXOStats(type, db, blockman); }};
+    write(10, /*final=*/true);
+    const auto before{stats(kernel::CoinStatsHashType::HASH_SERIALIZED)};
+    BOOST_REQUIRE(before);
+    BOOST_CHECK_EQUAL(before->nHeight, tip_height);
+    BOOST_CHECK_EQUAL(before->coins_count, 1U);
+
+    // A cursor taken before the run reads the database as it was then, best block and coins.
+    auto cursor{db.Cursor()};
+    write(11, /*final=*/false);
+    BOOST_CHECK(db.GetBestBlock().IsNull());
+    for (const auto type : {kernel::CoinStatsHashType::HASH_SERIALIZED, kernel::CoinStatsHashType::MUHASH, kernel::CoinStatsHashType::NONE}) {
+        BOOST_CHECK(!stats(type));
+    }
+    BOOST_CHECK(cursor->GetBestBlock() == tip_hash);
+    const auto from_cursor{kernel::ComputeUTXOStats(kernel::CoinStatsHashType::HASH_SERIALIZED, db, blockman, {}, std::move(cursor))};
+    BOOST_REQUIRE(from_cursor);
+    BOOST_CHECK_EQUAL(from_cursor->nHeight, tip_height);
+    BOOST_CHECK_EQUAL(from_cursor->coins_count, 1U);
+
+    db.WriteRun({}, tip_hash, tip_hash, /*final=*/true);
+    const auto after{stats(kernel::CoinStatsHashType::HASH_SERIALIZED)};
+    BOOST_REQUIRE(after);
+    BOOST_CHECK_EQUAL(after->nHeight, tip_height);
+    BOOST_CHECK_EQUAL(after->coins_count, 2U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

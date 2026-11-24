@@ -1480,13 +1480,13 @@ BOOST_FIXTURE_TEST_CASE(connector_connects_what_it_is_handed, TestChain100Setup)
 
     const auto first{std::make_shared<const CBlock>(CreateBlock({}, script))};
     BOOST_REQUIRE(chainman.ProcessNewBlock(first, /*force_processing=*/true, /*min_pow_checked=*/true, nullptr, /*activate_async=*/true));
-    chainman.WaitForPendingBlocks(chainman.IsInitialBlockDownload());
+    chainman.WaitForPendingBlocks();
     BOOST_CHECK_EQUAL(tip(), first->GetHash());
 
     chainman.StopConnector();
     const auto second{std::make_shared<const CBlock>(CreateBlock({}, script))};
     BOOST_REQUIRE(chainman.ProcessNewBlock(second, /*force_processing=*/true, /*min_pow_checked=*/true, nullptr, /*activate_async=*/true));
-    chainman.WaitForPendingBlocks(chainman.IsInitialBlockDownload());
+    chainman.WaitForPendingBlocks();
     {
         LOCK(::cs_main);
         const CBlockIndex* index{chainman.m_blockman.LookupBlockIndex(second->GetHash())};
@@ -1500,34 +1500,34 @@ BOOST_FIXTURE_TEST_CASE(connector_connects_what_it_is_handed, TestChain100Setup)
     BOOST_CHECK_EQUAL(tip(), second->GetHash());
 }
 
-//! The waits and the yield go by the copy they are given, not by the latch: an operation that started in
-//! the download finishes as one of the download after the latch fell.
+//! The yield goes by the copy it is given, not by the latch: an operation that started in the download
+//! finishes as one of the download after the latch fell.
 BOOST_FIXTURE_TEST_CASE(a_copy_outlives_the_latch, TestChain100Setup)
 {
     ChainstateManager& chainman{*Assert(m_node.chainman)};
     BOOST_REQUIRE(!chainman.IsInitialBlockDownload());
-    // Nothing is queued: neither copy gives way, and neither wait has anything to wait for.
+    // Nothing is queued: neither copy gives way, and the wait has nothing to wait for.
     BOOST_CHECK(!chainman.YieldHistoricalActivation(/*in_ibd=*/true));
     BOOST_CHECK(!chainman.YieldHistoricalActivation(/*in_ibd=*/false));
-    chainman.WaitForPendingBlocks(/*in_ibd=*/true);
-    chainman.WaitForPendingBlocks(/*in_ibd=*/false);
+    chainman.WaitForPendingBlocks();
 
     // An activation is handed to the connector, which cannot attempt it while cs_main is held here.
-    std::future<void> download;
     std::future<void> tip;
     {
         LOCK(::cs_main);
         std::async(std::launch::async, [&] { chainman.SignalConnector(); }).get();
-        download = std::async(std::launch::async, [&] { chainman.WaitForPendingBlocks(/*in_ibd=*/true); });
-        tip = std::async(std::launch::async, [&] { chainman.WaitForPendingBlocks(/*in_ibd=*/false); });
-        // The latch says tip. The wait that was given the download's copy goes by the copy: it returns with
-        // the activation still to be attempted.
-        BOOST_REQUIRE(download.wait_for(std::chrono::seconds{60}) == std::future_status::ready);
-        // The wait that was given the tip's copy is still waiting. (A slow thread can make this pass, not fail.)
+        tip = std::async(std::launch::async, [&] { chainman.WaitForPendingBlocks(); });
+        BOOST_CHECK(chainman.AnyHandOffPending());
+        // The wait is still waiting. (A slow thread can make this pass, not fail.)
         BOOST_CHECK(tip.wait_for(std::chrono::milliseconds{100}) == std::future_status::timeout);
+        // The download's copy never gives way. (The tip's copy gives way only until the connector takes the
+        // activation, which it does without cs_main: either answer is right here.)
+        BOOST_CHECK(!chainman.YieldHistoricalActivation(/*in_ibd=*/true));
     }
-    // With cs_main free the connector attempts the activation, and that wait returns too.
+    // With cs_main free the connector attempts the activation, and the wait returns.
     tip.get();
+    // The activation was taken, so the tip's copy no longer gives way either.
+    BOOST_CHECK(!chainman.YieldHistoricalActivation(/*in_ibd=*/false));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

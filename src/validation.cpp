@@ -2376,6 +2376,7 @@ int ApplyTxInUndo(Coin&& undo, CCoinsViewCache& view, const COutPoint& out)
 DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
 {
     AssertLockHeld(::cs_main);
+    BLOCK_FILE_WORK_UNDER_CS_MAIN("the undo data of a block disconnected under the lock, where it was not read before");
 
     CBlockUndo blockUndo;
     if (!m_blockman.ReadBlockUndo(blockUndo, *pindex)) {
@@ -3413,6 +3414,7 @@ bool Chainstate::FlushStateToDisk(
                 step(node::FlushStep::Unlink);
                 if (nManualPruneHeight > 0) {
                     // A request (pruneblockchain) returns once its files are gone.
+                    BLOCK_FILE_WORK_UNDER_CS_MAIN("pruneblockchain waits for its files to be removed");
                     m_blockman.UnlinkPrunedFiles(setFilesToPrune);
                 } else {
                     // Nothing waits for the files to go: removed on a block I/O thread, not under cs_main.
@@ -3562,6 +3564,7 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     // Read block from disk, unless it was read before the hold.
     std::shared_ptr<CBlock> pblock{std::move(read.block)};
     if (!pblock) {
+        BLOCK_FILE_WORK_UNDER_CS_MAIN("a block to disconnect that was not read before the hold");
         pblock = std::make_shared<CBlock>();
         if (!m_blockman.ReadBlock(*pblock, *pindexDelete)) {
             LogError("DisconnectTip(): Failed to read block\n");
@@ -5601,7 +5604,11 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
                         // at its publication, as a window block does.
                         release_stage_hold();
                         node::BlockManager::BlockBytes read;
-                        if (on_disk) read = m_blockman.ReadBlockBytes(block_pos);
+                        if (on_disk) {
+                            std::optional<node::BlockFileWorkUnderMain> under_hold;
+                            if (reorg_lock_main) under_hold.emplace("a reorganisation's block to connect that is not in memory");
+                            read = m_blockman.ReadBlockBytes(block_pos);
+                        }
                         RunConnectTask(*staged, std::move(read));
                     } else {
                         if (on_disk) {
@@ -6997,23 +7004,18 @@ bool ChainstateManager::FinishAcceptBlock(const CBlock& block, BlockValidationSt
 bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
 {
     AssertLockHeld(cs_main);
-    PreparedBlock prepared;
-    if (!PrepareAcceptBlockHeader(*pblock, state, ppindex, fRequested, fNewBlock, min_pow_checked, prepared)) return false;
-    if (!prepared.check) return true;
-    const bool checks_ok{CheckAcceptBlock(*pblock, state, prepared)};
-    if (!PrepareAcceptBlockStorage(pblock, state, checks_ok, dbp, fNewBlock, prepared)) return false;
-    if (!prepared.store) return true;
-    bool written{true};
-    std::optional<std::string> write_error;
-    if (prepared.write) {
-        try {
-            written = m_blockman.WriteBlockAt(*pblock, prepared.pos);
-        } catch (const std::runtime_error& e) {
-            written = false;
-            write_error = e.what();
-        }
+    NewBlockInProcess in;
+    in.block = pblock;
+    if (!PrepareAcceptBlockHeader(*pblock, state, ppindex, fRequested, fNewBlock, min_pow_checked, in.prepared)) return false;
+    if (!in.prepared.check) return true;
+    const bool checks_ok{CheckAcceptBlock(*pblock, state, in.prepared)};
+    if (!PrepareAcceptBlockStorage(pblock, state, checks_ok, dbp, fNewBlock, in.prepared)) return false;
+    if (!in.prepared.store) return true;
+    {
+        BLOCK_FILE_WORK_UNDER_CS_MAIN("a block accepted in one call: the external block loader and tests");
+        WriteNewBlock(in);
     }
-    return FinishAcceptBlock(*pblock, state, prepared, written, write_error);
+    return FinishAcceptBlock(*pblock, state, in.prepared, in.written, in.write_error);
 }
 
 bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& block, bool force_processing, bool min_pow_checked, bool* new_block, bool activate_async)
@@ -7076,7 +7078,7 @@ bool ChainstateManager::AcceptNewBlock(NewBlockInProcess& in, const std::shared_
 
 void ChainstateManager::WriteNewBlock(NewBlockInProcess& in)
 {
-    // No lock held, and none taken: on a block I/O thread for a receive task.
+    // No lock taken: on a block I/O thread for a receive task, or under cs_main in AcceptBlock().
     if (!in.prepared.store || !in.prepared.write) return;
     try {
         in.written = m_blockman.WriteBlockAt(*in.block, in.prepared.pos);
@@ -7419,6 +7421,7 @@ VerifyDBResult CVerifyDB::VerifyDB(
     int nCheckLevel, int nCheckDepth)
 {
     AssertLockHeld(cs_main);
+    BLOCK_FILE_WORK_UNDER_CS_MAIN("verifying at the start and for verifychain");
     chainstate.m_blockman.SettleUndoWrites();
 
     if (chainstate.m_chain.Tip() == nullptr || chainstate.m_chain.Tip()->pprev == nullptr) {
@@ -7581,6 +7584,7 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
 bool Chainstate::ReplayBlocks()
 {
     LOCK(cs_main);
+    BLOCK_FILE_WORK_UNDER_CS_MAIN("replaying an interrupted write-out at the start");
 
     CCoinsView& db = this->CoinsDB();
     CCoinsViewCache cache(&db);

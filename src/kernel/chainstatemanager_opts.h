@@ -62,8 +62,9 @@ struct ChainstateManagerOpts {
     //! Number of script check worker threads. Zero means no parallel verification.
     int worker_threads_num{0};
     //! Number of worker threads of the connect pool: they validate the blocks of the connect window during
-    //! initial block download. Zero means that the blocks of a connect window that was asked for are
-    //! validated one after another.
+    //! initial block download and share the reads of a block's inputs from the chainstate database. Zero
+    //! means that the blocks of a connect window that was asked for are validated one after another, and
+    //! that a block's inputs are read by the thread that validates it.
     int32_t prevoutfetch_threads_num{DEFAULT_PREVOUTFETCH_THREADS};
     //! Blocks validated at the same time during initial block download (-connectwindow). Zero means
     //! twice as many as the connect pool has workers; one disables the window.

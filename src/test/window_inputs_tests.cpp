@@ -24,15 +24,20 @@
 #include <util/byte_units.h>
 #include <util/not_null.h>
 #include <util/threadpool.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -456,6 +461,116 @@ BOOST_AUTO_TEST_CASE(resolve_inputs_by_position_from_window_tier_and_database)
     BOOST_CHECK(db.HaveCoin(spent_in_tier));
     view.Release();
     store.SanityCheck();
+}
+
+//! A store's base whose reads are counted and, once armed, held: a read on another thread than the one that armed it
+//! (a helper of a block's input reads) waits until released, and that thread's own first read waits until a
+//! helper is inside one, so that a helper always has an input to read.
+class HoldingBase final : public CCoinsViewBacked
+{
+public:
+    using CCoinsViewBacked::CCoinsViewBacked;
+    mutable std::atomic<int> reads{0};
+    mutable std::atomic<bool> helper_inside{false};
+    std::thread::id owner;
+    bool armed{false};
+    std::latch release{1};
+
+    std::optional<Coin> GetCoin(const COutPoint& outpoint) const override
+    {
+        Hold();
+        return CCoinsViewBacked::GetCoin(outpoint);
+    }
+    std::optional<Coin> PeekCoin(const COutPoint& outpoint) const override
+    {
+        Hold();
+        return CCoinsViewBacked::PeekCoin(outpoint);
+    }
+
+private:
+    void Hold() const
+    {
+        ++reads;
+        if (!armed) return;
+        if (std::this_thread::get_id() == owner) {
+            helper_inside.wait(false);
+        } else {
+            helper_inside = true;
+            helper_inside.notify_all();
+            release.wait();
+        }
+    }
+};
+
+//! The block's worker shares its reads of the database with the pool (ResolveInputs()). It waits for a helper that
+//! is inside a read before it leaves, and a helper that comes after it left reads nothing: what it would read into
+//! is the worker's.
+BOOST_AUTO_TEST_CASE(resolve_inputs_waits_for_its_helpers)
+{
+    using namespace std::chrono_literals;
+    CCoinsViewDB db{MemoryDb("store"), {}};
+    HoldingBase base{&db};
+    CoinsStore store{&base, 4, true};
+    store.SetBestBlock(uint256::ONE);
+    std::vector<COutPoint> outpoints;
+    for (uint8_t i{0}; i < 16; ++i) {
+        outpoints.emplace_back(Txid::FromUint256(uint256{static_cast<uint8_t>(30 + i)}), 0);
+        store.AddCoin(outpoints.back(), Coin{CTxOut{COIN, CScript{} << OP_TRUE}, 1, false}, false);
+    }
+    store.Sync();
+    store.DropClean();
+    CBlock block;
+    block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
+    block.vtx.push_back(Spend(outpoints, {COIN}));
+    util::NotNull pool{std::make_shared<ThreadPool>("test")};
+    pool->Start(2);
+    BlockApplyView view{store, pool, /*deterministic=*/true};
+    std::vector<Coin> coins;
+
+    // A helper inside a read: the worker reads the other inputs and waits for it. The releaser gives a worker
+    // that would leave early a moment to do so before it lets the helper go.
+    base.reads = 0;
+    base.owner = std::this_thread::get_id();
+    base.armed = true;
+    std::atomic<bool> returned{false};
+    std::atomic<bool> waited{false};
+    std::thread releaser{[&] {
+        base.helper_inside.wait(false);
+        const auto deadline{SteadyClock::now() + 60s};
+        while (base.reads < int(outpoints.size()) && SteadyClock::now() < deadline) UninterruptibleSleep(1ms);
+        const auto grace{SteadyClock::now() + 100ms};
+        while (!returned && SteadyClock::now() < grace) UninterruptibleSleep(1ms);
+        waited = base.reads == int(outpoints.size()) && !returned;
+        base.release.count_down();
+    }};
+    view.SetHeight(2);
+    view.ResolveInputs(block, coins);
+    returned = true;
+    const bool all_read{std::ranges::none_of(coins, [](const Coin& coin) { return coin.IsSpent(); })};
+    releaser.join();
+    BOOST_CHECK(waited);
+    BOOST_REQUIRE_EQUAL(coins.size(), outpoints.size());
+    BOOST_CHECK(all_read);
+    view.Release();
+
+    // A helper that comes after the worker left: the pool's workers are held, so that the helper's task waits in
+    // the queue while the worker reads every input itself and leaves. Then the helper reads nothing.
+    base.armed = false;
+    base.reads = 0;
+    const auto held{std::make_shared<std::latch>(1)};
+    const auto busy{std::make_shared<std::latch>(2)};
+    for (int i{0}; i < 2; ++i) BOOST_REQUIRE(pool->Submit([held, busy] { busy->count_down(); held->wait(); }));
+    busy->wait();
+    view.SetHeight(2);
+    view.ResolveInputs(block, coins);
+    BOOST_CHECK_EQUAL(base.reads, int(outpoints.size()));
+    BOOST_CHECK_EQUAL(pool->WorkQueueSize(), 1U);
+    held->count_down();
+    // Runs what is queued, the helper's task, and joins the workers.
+    pool->Stop();
+    BOOST_CHECK_EQUAL(base.reads, int(outpoints.size()));
+    BOOST_CHECK(std::ranges::none_of(coins, [](const Coin& coin) { return coin.IsSpent(); }));
+    view.Release();
 }
 
 //! Before a window block's first transaction the view answers the BIP30 check for all of the block's

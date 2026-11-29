@@ -1028,8 +1028,8 @@ void CoinsStore::SanityCheck() const
 // ---------------------------------------------------------------------------------------------------------
 // BlockApplyView
 
-BlockApplyView::BlockApplyView(CoinsStore& store, util::NotNullSharedPtr<ThreadPool>, bool deterministic)
-    : CCoinsViewCache(&store, deterministic), m_store{store}
+BlockApplyView::BlockApplyView(CoinsStore& store, util::NotNullSharedPtr<ThreadPool> thread_pool, bool deterministic)
+    : CCoinsViewCache(&store, deterministic), m_store{store}, m_pool{std::move(thread_pool)}
 {
 }
 
@@ -1048,6 +1048,43 @@ void CoinsStore::FetchInto(std::span<const COutPoint> outpoints, std::span<const
         }
     });
 }
+
+namespace {
+/**
+ * The reads of the database that one block's inputs need, shared out: the block's worker and each worker
+ * of the pool that comes by claim the next input and read it, until none is left. The block's worker
+ * leaves once no other is inside; one that comes later finds nothing to claim and touches only this.
+ */
+struct InputReads {
+    const CoinsStore& store;
+    const bool keep;
+    //! The block's worker's own, as long as it has not left.
+    const std::vector<COutPoint>& outpoints;
+    std::vector<Coin>& coins;
+    const std::vector<uint32_t> missing;
+    std::atomic<uint32_t> next{0};
+    std::atomic<uint32_t> helpers{0};
+
+    void Read()
+    {
+        for (uint32_t k; (k = next.fetch_add(1)) < missing.size();) {
+            const uint32_t i{missing[k]};
+            // A window block's read leaves the coin in the tier, clean (SetKeepBaseReads()).
+            std::optional<Coin> coin{keep ? store.GetCoin(outpoints[i]) : store.PeekCoin(outpoints[i])};
+            if (coin) coins[i] = std::move(*coin);
+        }
+    }
+};
+//! The block's worker leaves, however it does: nothing more is claimed, and no helper is inside after it.
+struct InputReadsLeave {
+    InputReads& reads;
+    ~InputReadsLeave()
+    {
+        reads.next.store(static_cast<uint32_t>(reads.missing.size()));
+        for (uint32_t inside; (inside = reads.helpers.load()) != 0;) reads.helpers.wait(inside);
+    }
+};
+} // namespace
 
 void BlockApplyView::ResolveInputs(const CBlock& block, std::vector<Coin>& coins)
 {
@@ -1068,12 +1105,32 @@ void BlockApplyView::ResolveInputs(const CBlock& block, std::vector<Coin>& coins
     }
     std::vector<uint8_t> found;
     m_store.FetchInto(outpoints, rest, coins, found);
+    std::vector<uint32_t> missing;
     for (const uint32_t i : rest) {
-        if (found[i]) continue;
-        // A window block's read leaves the coin in the tier, clean (SetKeepBaseReads()).
-        std::optional<Coin> coin{m_keep_base_reads ? m_store.GetCoin(outpoints[i]) : m_store.PeekCoin(outpoints[i])};
-        if (coin) coins[i] = std::move(*coin);
+        if (!found[i]) missing.push_back(i);
     }
+    if (missing.empty()) return;
+    // What neither has is read from the database, one read at a time on this worker. The window publishes
+    // in order, so workers stand free behind its lowest blocks while these wait for the device: they
+    // are asked to read beside this one, a task for every few reads, behind everything else queued for
+    // the pool, so that only a worker with nothing to run takes one.
+    constexpr size_t READS_PER_TASK{8};
+    const size_t workers{m_pool->WorkersCount()};
+    const size_t tasks{std::min(workers > 1 ? workers - 1 : 0, missing.size() / READS_PER_TASK)};
+    const auto reads{std::make_shared<InputReads>(m_store, m_keep_base_reads, outpoints, coins, std::move(missing))};
+    const InputReadsLeave leave{*reads};
+    // One task at a time, each waking one worker; not taken (the pool is stopping), this worker reads the rest.
+    for (size_t i{0}; i < tasks; ++i) {
+        if (!m_pool->Submit([reads]() noexcept {
+                WAITED_FOR_UNDER_LOCK("a window block's input reads"); // waited for by the block's validation
+                reads->helpers.fetch_add(1);
+                reads->Read();
+                if (reads->helpers.fetch_sub(1) == 1) reads->helpers.notify_all();
+            })) {
+            break;
+        }
+    }
+    reads->Read();
 }
 
 bool BlockApplyView::SpendCoin(const COutPoint& outpoint, Coin* moveto)

@@ -2150,7 +2150,8 @@ public:
     std::optional<int> BlocksAheadOfTip() const LOCKS_EXCLUDED(::cs_main);
 
     CCheckQueue<CScriptCheck>& GetCheckQueue() { return m_script_check_queue; }
-    //! The connect pool: the parses and validations of the window's blocks (sized by -prevoutfetchthreads).
+    //! The connect pool: the parses and validations of the window's blocks and the shared reads of their
+    //! inputs (sized by -prevoutfetchthreads).
     //! Shared by every chainstate's views.
     const util::NotNullSharedPtr<ThreadPool> m_connect_pool;
     /**

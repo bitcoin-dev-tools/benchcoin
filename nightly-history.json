@@ -17181,8 +17181,8 @@
     {
       "date": "2026-11-27",
       "commit": "afedb19cca4c3b40d89514fb0c66b0c20e4f5d62",
-      "mean": 2139.74899438346,
-      "stddev": 3.2078772426613194,
+      "mean": 2102.05340729216,
+      "stddev": 24.971016126264086,
       "runs": 2,
       "config": {
         "full_ibd": false,
@@ -17207,13 +17207,13 @@
         "os_kernel": "6.6.162",
         "total_ram_gb": 62.0
       },
-      "run_date": "2026-11-29"
+      "run_date": "2026-11-30"
     },
     {
       "date": "2026-11-27",
       "commit": "afedb19cca4c3b40d89514fb0c66b0c20e4f5d62",
-      "mean": 2212.9923966343604,
-      "stddev": 11.649354596313806,
+      "mean": 2186.85833843616,
+      "stddev": 24.610608753883707,
       "runs": 2,
       "config": {
         "full_ibd": false,
@@ -17238,7 +17238,7 @@
         "os_kernel": "6.6.162",
         "total_ram_gb": 62.0
       },
-      "run_date": "2026-11-29"
+      "run_date": "2026-11-30"
     }
   ]
 }

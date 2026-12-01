@@ -1052,7 +1052,7 @@ public:
     //! @returns A reference to the in-memory cache of the UTXO set.
     CCoinsViewCache& CoinsTip() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return CoinsStoreTip(); }
 
-    //! @returns The same object as CoinsTip(), with the young tier's own interface (the write-out).
+    //! @returns The same object as CoinsTip(), with the young tier's own interface (the lag write-out).
     CoinsStore& CoinsStoreTip() EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
         AssertLockHeld(::cs_main);
@@ -1097,16 +1097,19 @@ public:
     size_t m_coinstip_cache_size_bytes{0};
 
     /**
-     * Start a write-out run of the young tier: every change goes to the coins database on the block
-     * manager's executor, behind the undo writes queued so far and together with the block-file sync and
-     * the block index write, so that the marker never names a tip whose data is not durable. The run
-     * streams from the tier a chunk at a time, each chunk clean as it lands. The completion (under cs_main)
-     * records the head the database now holds, drops the tier's entries if `drop_clean`, and notifies
-     * ChainStateFlushed. Returns false on a fatal error.
+     * Start a write-out run of the young tier: every change at or below `bound_height` goes to the coins
+     * database on the block manager's executor, behind the undo writes queued so far and together with the
+     * block-file sync and the block index write, so that the marker never names a tip whose data is not
+     * durable. The run streams from the tier a chunk at a time, each chunk clean as it lands. The completion
+     * (under cs_main) records the head the database now holds, evicts clean entries down to `evict_to`
+     * bytes if given, and notifies ChainStateFlushed. `final` drains the tier, and is forced while the
+     * written head is not on the active chain: after a disconnect only a whole write leaves the database
+     * at a block the marker can name. Returns false on a fatal error.
      */
     //! `mode` and `for_prune` are the flush's that starts the run, for the utxocache:flush tracepoint the run
     //! fires when it lands.
-    bool StartWriteOutRun(BlockValidationState& state, bool drop_clean, FlushStateMode mode = FlushStateMode::NONE, bool for_prune = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool StartWriteOutRun(BlockValidationState& state, int bound_height, bool final, std::optional<size_t> evict_to = {},
+                          FlushStateMode mode = FlushStateMode::NONE, bool for_prune = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! Wait for a write-out run in flight and every effect queued before now (the undo writes, and the
     //! sync of an undo file that the last of them completed) and apply their completions. Nothing is
     //! queued meanwhile: effects are queued under cs_main, which the caller holds. Precondition O8 with
@@ -1380,8 +1383,12 @@ protected:
     NodeClock::time_point m_next_write{NodeClock::time_point::max()};
     const CBlockIndex* m_last_flushed_block GUARDED_BY(::cs_main){nullptr};
     //! Set by a step around a block's periodic write: a write-out run started there is waited for by the
-    //! activating thread once it has released cs_main, not inside FlushStateToDisk().
+    //! activating thread once it has released cs_main, not inside FlushStateToDisk(). So is the run that
+    //! automatic pruning needs; the files are then chosen by the next flush.
     bool m_defer_write_out_wait GUARDED_BY(::cs_main){false};
+    //! Set around a block's publication: the write-out before the tip moves leaves automatic pruning to the
+    //! periodic write of the same hold.
+    bool m_prune_at_periodic_write GUARDED_BY(::cs_main){false};
     //! The write-out runs that failed (a fatal error is raised for each). What rests on a run having
     //! landed, the removal of pruned files, compares it across the wait.
     uint64_t m_write_out_runs_failed GUARDED_BY(::cs_main){0};

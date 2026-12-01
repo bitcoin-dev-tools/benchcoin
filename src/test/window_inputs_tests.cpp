@@ -252,10 +252,10 @@ BOOST_AUTO_TEST_CASE(block_apply_view_connects_a_block_as_a_cache_does)
 
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(prev);
+    store.SetBestBlock(prev, 1);
     store.AddCoin(SEEDED_OUT, Coin{seeded}, false);
     store.Sync();
-    store.DropClean();
+    store.EvictClean(0);
     BOOST_REQUIRE_EQUAL(store.GetCacheSize(), 0U); // the coin is in the database only
     util::NotNull pool{std::make_shared<ThreadPool>("test")}; // no workers: lookups are served inline
     BlockApplyView view{store, pool, /*deterministic=*/true};
@@ -282,7 +282,7 @@ BOOST_AUTO_TEST_CASE(block_apply_view_connects_a_block_as_a_cache_does)
     BOOST_REQUIRE_MESSAGE(chain.Connect(block, ctx, view, state, result), state.ToString());
     CheckSameUndo(result.undo, cache_result.undo);
     CommitConnectedBlock(view, block, result.undo, 2);
-    view.ConfirmCommitted();
+    view.ConfirmCommitted(2);
     store.SanityCheck();
 
     BOOST_CHECK(store.GetBestBlock() == block.GetHash());
@@ -311,10 +311,10 @@ BOOST_AUTO_TEST_CASE(block_apply_view_rejects_a_block_as_a_cache_does)
 
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(prev);
+    store.SetBestBlock(prev, 1);
     store.AddCoin(SEEDED_OUT, Coin{seeded}, false);
     store.Sync();
-    store.DropClean();
+    store.EvictClean(0);
     util::NotNull pool{std::make_shared<ThreadPool>("test")}; // no workers: lookups are served inline
     BlockApplyView view{store, pool, /*deterministic=*/true};
 
@@ -361,7 +361,7 @@ BOOST_AUTO_TEST_CASE(fetch_into_fills_the_positions_it_is_given)
 {
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(uint256::ONE);
+    store.SetBestBlock(uint256::ONE, 1);
     const std::vector<COutPoint> outpoints{
         COutPoint{Txid::FromUint256(uint256{10}), 0}, // in the database
         COutPoint{Txid::FromUint256(uint256{11}), 0}, // in the tier
@@ -374,7 +374,7 @@ BOOST_AUTO_TEST_CASE(fetch_into_fills_the_positions_it_is_given)
     store.AddCoin(outpoints[0], Coin{made[0]}, false);
     store.AddCoin(outpoints[2], Coin{made[2]}, false);
     store.Sync();
-    store.DropClean();
+    store.EvictClean(0);
     store.AddCoin(outpoints[1], Coin{made[1]}, false);
     store.AddCoin(outpoints[4], Coin{made[4]}, false);
     BOOST_REQUIRE(store.SpendCoin(outpoints[2]));
@@ -404,7 +404,7 @@ BOOST_AUTO_TEST_CASE(resolve_inputs_by_position_from_window_tier_and_database)
     Chain chain;
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(uint256::ONE);
+    store.SetBestBlock(uint256::ONE, 1);
     const COutPoint in_db{Txid::FromUint256(uint256{10}), 0};
     const COutPoint in_tier{Txid::FromUint256(uint256{11}), 0};
     const COutPoint spent_in_tier{Txid::FromUint256(uint256{12}), 0};
@@ -413,7 +413,7 @@ BOOST_AUTO_TEST_CASE(resolve_inputs_by_position_from_window_tier_and_database)
     store.AddCoin(in_db, Coin{db_coin}, false);
     store.AddCoin(spent_in_tier, Coin{db_coin}, false);
     store.Sync();
-    store.DropClean();
+    store.EvictClean(0);
     store.AddCoin(in_tier, Coin{tier_coin}, false);
     BOOST_REQUIRE(store.SpendCoin(spent_in_tier));
 
@@ -511,14 +511,14 @@ BOOST_AUTO_TEST_CASE(resolve_inputs_waits_for_its_helpers)
     CCoinsViewDB db{MemoryDb("store"), {}};
     HoldingBase base{&db};
     CoinsStore store{&base, 4, true};
-    store.SetBestBlock(uint256::ONE);
+    store.SetBestBlock(uint256::ONE, 1);
     std::vector<COutPoint> outpoints;
     for (uint8_t i{0}; i < 16; ++i) {
         outpoints.emplace_back(Txid::FromUint256(uint256{static_cast<uint8_t>(30 + i)}), 0);
         store.AddCoin(outpoints.back(), Coin{CTxOut{COIN, CScript{} << OP_TRUE}, 1, false}, false);
     }
     store.Sync();
-    store.DropClean();
+    store.EvictClean(0);
     CBlock block;
     block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
     block.vtx.push_back(Spend(outpoints, {COIN}));
@@ -582,7 +582,7 @@ BOOST_AUTO_TEST_CASE(have_any_output_agrees_with_have_coin)
 {
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(uint256::ONE);
+    store.SetBestBlock(uint256::ONE, 1);
     const CTransactionRef none_a{Made(1)};
     const CTransactionRef none_b{Made(2)};
     const CTransactionRef in_tier{Made(3)};
@@ -593,7 +593,7 @@ BOOST_AUTO_TEST_CASE(have_any_output_agrees_with_have_coin)
     const CTransactionRef above{Made(8)};
     store.AddCoin(COutPoint{in_db->GetHash(), 0}, Coin{in_db->vout[0], 1, false}, false);
     store.Sync();
-    store.DropClean();
+    store.EvictClean(0);
     store.AddCoin(COutPoint{in_tier->GetHash(), 1}, Coin{in_tier->vout[1], 1, false}, false);
     store.AddCoin(COutPoint{shadowed->GetHash(), 0}, Coin{CTxOut{COIN, CScript{} << OP_TRUE}, 1, false}, false);
     StubWindow window;
@@ -649,7 +649,7 @@ BOOST_AUTO_TEST_CASE(own_limit_follows_set_transaction)
 {
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(uint256::ONE);
+    store.SetBestBlock(uint256::ONE, 1);
     const CTransactionRef lower{Made(1)};
     const std::vector<CTransactionRef> own{Made(2), Made(3), Made(4), Made(5)};
     const CTransactionRef upper{Made(6)};
@@ -688,7 +688,7 @@ BOOST_AUTO_TEST_CASE(transaction_inputs_answered_by_address)
 {
     CCoinsViewDB db{MemoryDb("store"), {}};
     CoinsStore store{&db, 4, true};
-    store.SetBestBlock(uint256::ONE);
+    store.SetBestBlock(uint256::ONE, 1);
     const COutPoint held{Txid::FromUint256(uint256{10}), 0};
     store.AddCoin(held, Coin{CTxOut{5 * COIN, CScript{} << OP_TRUE}, 1, false}, false);
     const CTransactionRef tx{Spend({held}, {COIN})};

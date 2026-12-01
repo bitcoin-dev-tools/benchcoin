@@ -2007,7 +2007,8 @@ void Chainstate::SettleWriteOut()
     m_blockman.m_effects.ApplyCompletions();
 }
 
-bool Chainstate::StartWriteOutRun(BlockValidationState& state, bool drop_clean, FlushStateMode mode, bool for_prune)
+bool Chainstate::StartWriteOutRun(BlockValidationState& state, int bound_height, bool final, std::optional<size_t> evict_to,
+                                  FlushStateMode mode, bool for_prune)
 {
     AssertLockHeld(::cs_main);
     CoinsStore& store{CoinsStoreTip()};
@@ -2020,9 +2021,11 @@ bool Chainstate::StartWriteOutRun(BlockValidationState& state, bool drop_clean, 
     Assert(!store.RunInFlight());
     // The run's new head is the block the tier's state corresponds to. During a disconnect that is already
     // the parent while m_chain still ends at the block being disconnected, so the tier's best block, not
-    // the chain's tip, is what the marker must name.
+    // the chain's tip, is what the marker must name; the bound and the settled head are its ancestors.
     const CBlockIndex* head{m_blockman.LookupBlockIndex(store.GetBestBlock())};
     if (!head) return true;
+    bound_height = std::clamp(bound_height, 0, head->nHeight);
+    // After a disconnect below the written head the store makes the run final itself (BeginWriteOut()).
 
     // The disk space estimate of FlushStateToDisk().
     if (!CheckDiskSpace(m_chainman.m_options.datadir, 48 * 2 * 2 * store.GetDirtyCount())) {
@@ -2043,29 +2046,35 @@ bool Chainstate::StartWriteOutRun(BlockValidationState& state, bool drop_clean, 
         bool for_prune;
     };
     const FlushTrace trace{NodeClock::now(), store.GetCacheSize(), store.DynamicMemoryUsage(), mode, for_prune};
-    std::shared_ptr<CoinsStore::WriteOutRun> run{store.BeginWriteOut(head->GetBlockHash())};
-    LogDebug(BCLog::COINDB, "Starting a coins write-out run: head %d", head->nHeight);
+    std::shared_ptr<CoinsStore::WriteOutRun> run{store.BeginWriteOut(bound_height, head->nHeight, head->GetBlockHash(), final)};
+    if (!run) return true;
+    run->evict_to = evict_to;
+    LogDebug(BCLog::COINDB, "Starting a coins write-out run: changes at or below height %d, head %d%s",
+             bound_height, head->nHeight, run->final ? ", final" : "");
 
     // Durability order inside the effect: block and undo files synced, block index committed, then the
     // coins with their marker. The executor runs effects in order, so the undo writes queued before this
     // run have landed by the time it runs. The coins are streamed from the tier a chunk at a time, each
     // collected under its shard's lock, written and settled; nothing is confirmed into the tier meanwhile
     // (the thread that started the run waits for it before it publishes another block), so the run sees
-    // one state of it.
+    // one state of it. The head and its ancestors do not change in the block index, so the effect looks the
+    // settled head up there.
     auto index_batch{std::make_shared<node::BlockManager::IndexBatch>(m_blockman.PrepareBlockIndexBatch())};
     const CBlockIndex* signal_at{FlushedSignalBlock(head, m_chain)};
     m_blockman.m_effects.Enqueue(
-        [run, index_batch, &store, &blockman = m_blockman, batch_bytes{m_chainman.m_options.coins_view.batch_write_bytes}]() -> bool {
+        [run, index_batch, &store, &db = CoinsDB(), head, &blockman = m_blockman, batch_bytes{m_chainman.m_options.coins_view.batch_write_bytes}]() -> bool {
             bool committed{false};
             bool written{false};
             const auto failure{util::RunWorkerTask({"Coins write-out run failed"}, [&] {
                 // The undo writes queued before this run have run; see ConnectBlock() for one that failed.
                 // Nor after a sync that failed on the way here (an undo file finished on this executor).
                 if (blockman.m_undo_write_failed || blockman.m_index_batch_lost || blockman.SyncFailed()) return;
+                // The coins disconnects restored, before the marker moves (DisconnectTip()).
+                if (!run->restored.empty()) db.WriteCoins(run->restored);
                 if (!blockman.SyncBatchFiles(*index_batch)) return;
                 blockman.CommitBlockIndexBatch(*index_batch);
                 committed = true;
-                store.StreamWriteOut(*run, batch_bytes);
+                store.StreamWriteOut(*run, [head](int height) { return Assert(head->GetAncestor(height))->GetBlockHash(); }, batch_bytes);
                 written = true;
             })};
             if (failure) LogError("%s", failure->what);
@@ -2073,7 +2082,7 @@ bool Chainstate::StartWriteOutRun(BlockValidationState& state, bool drop_clean, 
             if (!committed) blockman.m_index_batch_lost = true;
             return written;
         },
-        [this, run, drop_clean, trace, signal_at](bool ok) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        [this, run, evict_to, trace, signal_at](bool ok) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
             AssertLockHeld(::cs_main);
             if (!m_coins_views || !m_coins_views->m_store) return;
             CoinsStore& store{CoinsStoreTip()};
@@ -2092,9 +2101,10 @@ bool Chainstate::StartWriteOutRun(BlockValidationState& state, bool drop_clean, 
                 trace.count,
                 trace.usage,
                 trace.for_prune);
-            LogDebug(BCLog::COINDB, "Coins write-out run landed: %u changes (%.1f MiB)", (unsigned int)run->count, run->bytes / double(1_MiB));
-            // What the run wrote is clean now: a run started for memory frees it here.
-            if (drop_clean) store.DropClean();
+            LogDebug(BCLog::COINDB, "Coins write-out run landed: %u changes (%.1f MiB), settled at height %d%s",
+                     (unsigned int)run->count, run->bytes / double(1_MiB), run->settled_height, run->final ? ", final" : "");
+            // What the run wrote is clean now: a run started for memory frees it here, not at the next crossing.
+            if (evict_to) store.EvictClean(*evict_to);
             m_last_flushed_block = m_blockman.LookupBlockIndex(run->new_head);
             if (m_chainman.m_options.signals) {
                 m_chainman.m_options.signals->ChainStateFlushed(this->GetRole(), GetLocator(signal_at));
@@ -3225,7 +3235,11 @@ bool Chainstate::FlushStateToDisk(
         bool fFlushForPrune = false;
 
         CoinsCacheSizeState cache_state = GetCoinsCacheSizeState();
-        if (m_blockman.IsPruneMode() && (m_blockman.m_check_for_pruning || nManualPruneHeight > 0) && m_chainman.m_blockman.m_blockfiles_indexed) {
+        // An automatic check is left for a later flush while a write-out run is in flight: that is a step's,
+        // waited for by the activating thread once it has released cs_main, and what pruning needs is decided
+        // once it has landed. m_check_for_pruning stays set meanwhile.
+        if (m_blockman.IsPruneMode() && (m_blockman.m_check_for_pruning || nManualPruneHeight > 0) && m_chainman.m_blockman.m_blockfiles_indexed &&
+            (nManualPruneHeight > 0 || (!m_prune_at_periodic_write && !CoinsStoreTip().RunInFlight()))) {
             // Pruning takes files for a request, or with the block files at the prune target; below it no file
             // is chosen (FindFilesToPrune()). The check is made at every allocation of block or undo space.
             const bool prunes{nManualPruneHeight > 0 || m_blockman.AtPruneTarget(*this, m_chainman)};
@@ -3252,6 +3266,39 @@ bool Chainstate::FlushStateToDisk(
                 LogDebug(BCLog::PRUNE, "%s limited pruning to height %d\n", limiting_lock.value(), last_prune);
             }
 
+            // The coins database lags: after a crash it is replayed from its written head, which reads every
+            // block between that head and the tip, on both branches when the head is on one the chain has
+            // left. Pruning stays at or below the block the two have in common, as it stays below a prune
+            // lock. Where that holds back a file pruning could take, a write-out run first brings the database
+            // up to the height pruning may reach; it is on disk before the block index records a pruned file.
+            // The run is made only when pruning would take files: for a request, or with the block files at
+            // the prune target. Below the target the written head holds nothing back that would go.
+            // In the connect window's publishing hold the run is not waited for here, as no run started there
+            // is: the connector waits once it has released cs_main, and the files are chosen by the next
+            // flush, from the head that is written then. Until then the block files may exceed the target
+            // by what that run takes, as they exceed it until the flush after the block that crossed it.
+            // A request (pruneblockchain) waits: it returns once its files are gone.
+            bool prune_deferred{false};
+            {
+                CoinsStore& store{CoinsStoreTip()};
+                const auto written_fork_height{[&]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                    const CBlockIndex* written{store.WrittenHead().IsNull() ? nullptr : m_blockman.LookupBlockIndex(store.WrittenHead())};
+                    const CBlockIndex* fork{written ? m_chain.FindFork(*written) : nullptr};
+                    return fork ? fork->nHeight : 0;
+                }};
+                const int can_prune{GetPruneRange(nManualPruneHeight > 0 ? std::min(last_prune, nManualPruneHeight) : last_prune).second};
+                if (prunes && m_blockman.HasBlockFileEndingWithin(written_fork_height(), can_prune)) {
+                    // The run commits the block index.
+                    if (!CheckDiskSpace(m_blockman.m_opts.blocks_dir)) {
+                        return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
+                    }
+                    if (!StartWriteOutRun(state, can_prune, /*final=*/false, /*evict_to=*/std::nullopt, mode, /*for_prune=*/true)) return false;
+                    prune_deferred = m_defer_write_out_wait && nManualPruneHeight == 0;
+                    if (!prune_deferred) SettleWriteOut();
+                }
+                last_prune = std::min(last_prune, written_fork_height());
+            }
+
             if (nManualPruneHeight > 0) {
                 LOG_TIME_MILLIS_WITH_CATEGORY("find files to prune (manual)", BCLog::BENCH);
 
@@ -3259,7 +3306,7 @@ bool Chainstate::FlushStateToDisk(
                     setFilesToPrune,
                     std::min(last_prune, nManualPruneHeight),
                     *this);
-            } else {
+            } else if (!prune_deferred) {
                 LOG_TIME_MILLIS_WITH_CATEGORY("find files to prune", BCLog::BENCH);
 
                 m_blockman.FindFilesToPrune(setFilesToPrune, last_prune, *this, m_chainman);
@@ -3281,11 +3328,12 @@ bool Chainstate::FlushStateToDisk(
         // It's been a while since we wrote the block index and chain state to disk. Do this frequently, so we don't need to redownload or reindex after a crash.
         bool fPeriodicWrite = mode == FlushStateMode::PERIODIC && nNow >= m_next_write;
         CoinsStore& store{CoinsStoreTip()};
-        // A forced flush writes everything and waits. Everything else is a write-out run on the executor.
+        // A forced flush writes everything and waits. Everything else is a write-out run of the young tier's
+        // oldest changes on the executor.
         const bool synchronous{mode == FlushStateMode::FORCE_FLUSH || mode == FlushStateMode::FORCE_SYNC};
-        const bool run_due{!synchronous && (fCacheLarge || fCacheCritical || fPeriodicWrite || fFlushForPrune)};
-        bool should_write = synchronous || run_due;
-        // Whether anything went to disk: a call that found a run in flight started none.
+        const bool test_every_block{m_chainman.m_options.test_write_out_every_block && mode == FlushStateMode::IF_NEEDED && m_chain.Height() >= 2};
+        const bool should_write{synchronous || fCacheLarge || fCacheCritical || fPeriodicWrite || fFlushForPrune || test_every_block};
+        // Whether anything went to disk: a lag run that found nothing to write does not count.
         bool wrote{synchronous};
         // Whether a block index that records the files pruned by this call is on disk.
         bool prune_recorded{false};
@@ -3309,7 +3357,8 @@ bool Chainstate::FlushStateToDisk(
             if (!CheckDiskSpace(m_blockman.m_opts.blocks_dir)) {
                 return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
             }
-            if (synchronous) {
+            // The block index written over the block and undo data it refers to, made durable first.
+            const auto write_index{[&]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
                 {
                     LOG_TIME_MILLIS_WITH_CATEGORY("write block and undo data to disk", BCLog::BENCH);
 
@@ -3336,13 +3385,14 @@ bool Chainstate::FlushStateToDisk(
                 }
 
                 // Then update all block file information (which may refer to block and undo files).
-                {
-                    LOG_TIME_MILLIS_WITH_CATEGORY("write block index to disk", BCLog::BENCH);
-
-                    step(node::FlushStep::WriteIndex);
-                    m_blockman.WriteBlockIndexDB();
-                    prune_recorded = true;
-                }
+                LOG_TIME_MILLIS_WITH_CATEGORY("write block index to disk", BCLog::BENCH);
+                step(node::FlushStep::WriteIndex);
+                m_blockman.WriteBlockIndexDB();
+                prune_recorded = true;
+                return true;
+            }};
+            if (synchronous) {
+                if (!write_index()) return false;
 
                 if (!store.GetBestBlock().IsNull()) {
                     // Typical Coin structures on disk are around 48 bytes in size.
@@ -3359,7 +3409,13 @@ bool Chainstate::FlushStateToDisk(
                             return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
                         }
                     }
-                    // Flush the chainstate (which may refer to block index entries).
+                    // Flush the chainstate (which may refer to block index entries), the coins disconnects
+                    // restored first (DisconnectTip()).
+                    // They are let go only once written: a write that throws leaves them to the next attempt.
+                    if (!store.Restored().empty()) {
+                        CoinsDB().WriteCoins(store.Restored());
+                        store.TakeRestored();
+                    }
                     step(node::FlushStep::WriteCoins);
                     Assert(m_commits_ahead.load() == 0);
                     mode == FlushStateMode::FORCE_FLUSH ? store.Flush() : store.Sync();
@@ -3382,27 +3438,69 @@ bool Chainstate::FlushStateToDisk(
                 Assume(!fFlushForPrune || !store.RunInFlight());
                 const CBlockIndex* head{store.GetBestBlock().IsNull() ? nullptr : m_blockman.LookupBlockIndex(store.GetBestBlock())};
                 if (!store.RunInFlight() && head) {
-                    // The run writes the tier up to its best block. One started for memory drops the entries when
-                    // it lands: they are all clean then.
-                    const uint64_t failed_runs{m_write_out_runs_failed};
-                    if (!StartWriteOutRun(state, /*drop_clean=*/fCacheLarge || fCacheCritical, mode, fFlushForPrune)) return false;
-                    wrote = true;
-                    // The run is waited for here, inside the connection of the block that triggered it:
-                    // a write that outlived the connection would leave a crash between two blocks with
-                    // the later block accepted but not durable. A step's periodic write is the exception:
-                    // the activating thread waits as soon as it has released cs_main, before it publishes or
-                    // stages another block, so that the database write is not made under the lock. A run that
-                    // pruning rests on is always waited for here: the files are unlinked below.
-                    if (!m_defer_write_out_wait || fFlushForPrune) {
-                        SettleWriteOut();
-                        // The run wrote the block index before the coins, unless it failed.
-                        prune_recorded = m_write_out_runs_failed == failed_runs;
-                        if (prune_recorded) {
-                            // The run made the steps in the order of the write-out (StartWriteOutRun()).
-                            step(node::FlushStep::SyncFiles);
-                            step(node::FlushStep::WriteIndex);
-                            step(node::FlushStep::WriteCoins);
+                    const int tip_height{head->nHeight};
+                    // Before any dirty entry is written, drop the clean copies of old coins the budget can
+                    // no longer afford. The budget is the total the trigger measured the tier against
+                    // (GetCoinsCacheSizeState()), the mempool's unused allowance included: a target taken
+                    // from the cache size alone would have a run write far below what set it off.
+                    const int64_t mempool_spare{m_mempool ? std::max<int64_t>(int64_t(m_mempool->m_opts.max_size_bytes) - int64_t(m_mempool->DynamicMemoryUsage()), 0) : 0};
+                    const size_t budget{m_coinstip_cache_size_bytes + static_cast<size_t>(mempool_spare)};
+                    // A run for memory leaves half of the budget.
+                    const size_t target{budget / 2};
+                    const bool pressure{fCacheLarge || fCacheCritical};
+                    // A sweep finds only clean entries. Where they cannot bring the tier down to the target, as
+                    // after a run's own eviction, when nearly every entry is dirty, a sweep walks every map for
+                    // little: the run drops them as its walk passes them (CollectChunk()) and writes the rest of
+                    // what the budget is over by. Their bytes are counted at the average entry's.
+                    size_t clean_bytes{0};
+                    if (pressure) {
+                        const size_t entries{store.GetCacheSize()};
+                        const size_t clean{entries - std::min<size_t>(entries, store.GetDirtyCount())};
+                        clean_bytes = entries ? store.DynamicMemoryUsage() / entries * clean : 0;
+                        if (store.DynamicMemoryUsage() <= target + clean_bytes) {
+                            store.EvictClean(target);
+                            clean_bytes = 0;
                         }
+                    }
+                    const size_t usage{store.DynamicMemoryUsage()};
+                    std::optional<int> bound;
+                    if (fPeriodicWrite) {
+                        // The periodic write persists everything.
+                        bound = tip_height;
+                    } else if (pressure && usage > target) {
+                        bound = store.BoundForBytes(usage - target - std::min(clean_bytes, usage - target), tip_height);
+                    } else if (test_every_block) {
+                        bound = tip_height - 2;
+                    }
+                    const uint64_t failed_runs{m_write_out_runs_failed};
+                    if (bound) {
+                        // What a run for memory wrote is evicted down to the target when it lands.
+                        if (!StartWriteOutRun(state, *bound, /*final=*/fPeriodicWrite, pressure ? std::optional<size_t>{target} : std::nullopt, mode, fFlushForPrune)) return false;
+                    }
+                    if (store.RunInFlight()) {
+                        wrote = true;
+                        // The run is waited for here, inside the connection of the block that triggered it:
+                        // a write that outlived the connection would leave a crash between two blocks with
+                        // the later block accepted but not durable. A step's periodic write is the exception:
+                        // the activating thread waits as soon as it has released cs_main, before it publishes or
+                        // stages another block, so that the database write is not made under the lock. A run that
+                        // pruning rests on is always waited for here: the files are unlinked below.
+                        if (!m_defer_write_out_wait || fFlushForPrune) {
+                            SettleWriteOut();
+                            // The run wrote the block index before the coins, unless it failed.
+                            prune_recorded = m_write_out_runs_failed == failed_runs;
+                            if (prune_recorded) {
+                                // The run made the steps in the order of the write-out (StartWriteOutRun()).
+                                step(node::FlushStep::SyncFiles);
+                                step(node::FlushStep::WriteIndex);
+                                step(node::FlushStep::WriteCoins);
+                            }
+                        }
+                    } else if (fFlushForPrune) {
+                        // Nothing to write for the coins; the block index still records the pruned files, as in
+                        // every other write of it.
+                        if (!write_index()) return false;
+                        wrote = true;
                     }
                 }
             }
@@ -3423,8 +3521,8 @@ bool Chainstate::FlushStateToDisk(
             }
         }
 
-        // Only a write moves the timer: a call that found a run in flight leaves the periodic write due when
-        // it was.
+        // Only a write moves the timer: an event that evicted clean entries and wrote nothing, or found a run
+        // in flight, leaves the periodic write due when it was.
         if (wrote || m_next_write == NodeClock::time_point::max()) {
             constexpr auto range{DATABASE_WRITE_INTERVAL_MAX - DATABASE_WRITE_INTERVAL_MIN};
             m_next_write = FastRandomContext().rand_uniform_delay(NodeClock::now() + DATABASE_WRITE_INTERVAL_MIN, range);
@@ -3583,10 +3681,39 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
             LogError("DisconnectTip(): DisconnectBlock %s failed\n", pindexDelete->GetBlockHash().ToString());
             return false;
         }
+        // A coin this block spent that was created at or below the written head may never have reached the
+        // database: created and spent before a run carried it, the pair cancelled in the young tier,
+        // although the coin is alive at the written head. Restored here, it would not come back from a
+        // replay from the written head once a run has moved the marker: rolling forward never creates it,
+        // and the rollback of a fork below the written head never reaches this block. So the next run writes
+        // it before anything else, alone and without a marker (StartWriteOutRun()), and a forced flush
+        // before it flushes; nothing is written here. Until then the marker on disk is the old one, whose
+        // replay rolls forward along the old branch and leaves the reorganisation to be made again from
+        // the undo data. Its value is right whatever head the marker names: on the old branch, a replay rolls
+        // forward to this block or below it, which spends it or leaves it unspent as it was.
+        // A block at or below the written head is rolled back by any replay, which restores its coins. So is
+        // a block on another branch than the written head: the tier fell below the written head on the way
+        // there, every run since is final, and a crash before one lands leaves the database at the written
+        // head, from which the reorganisation is made again with the undo data. Such a block's coins are
+        // not the written head's, and are not written.
         CoinsStore& store{CoinsStoreTip()};
+        const CBlockIndex* written_index{store.WrittenHead().IsNull() ? nullptr : m_blockman.LookupBlockIndex(store.WrittenHead())};
+        const int written{written_index ? written_index->nHeight : -1};
+        std::vector<CoinWrite> restored;
+        if (written_index && pindexDelete->nHeight > written && pindexDelete->GetAncestor(written) == written_index) {
+            for (const auto& tx : block.vtx) {
+                if (tx->IsCoinBase()) continue;
+                for (const CTxIn& in : tx->vin) {
+                    const Coin& coin{view.AccessCoin(in.prevout)};
+                    if (!coin.IsSpent() && static_cast<int>(coin.nHeight) <= written) restored.push_back({in.prevout, coin});
+                }
+            }
+        }
         // As before a commit: a run in flight lands first (CoinsStore::BatchWrite()).
         if (store.RunInFlight()) SettleWriteOut();
         view.Flush(/*reallocate_cache=*/false); // local CCoinsViewCache goes out of scope
+        store.SetTierHeight(pindexDelete->nHeight - 1);
+        if (!restored.empty()) store.KeepWritten(std::move(restored));
     }
     LogDebug(BCLog::BENCH, "- Disconnect block: %.2fms\n",
              Ticks<MillisecondsDouble>(SteadyClock::now() - time_start));
@@ -4394,7 +4521,7 @@ void CommitGroup(CommitJob& job, size_t g)
         }
         if (part.empty()) continue;
         CoinsStore::ConfirmedReport report;
-        const uint32_t conflicts{s.view->Store().ApplyConfirmed(std::move(part), &report)};
+        const uint32_t conflicts{s.view->Store().ApplyConfirmed(std::move(part), job.heights[b], &report)};
         if (!report.unread.empty()) {
             LOCK(job.overwritten_mutex);
             for (const COutPoint* at : report.unread) job.unread.emplace_back(b, *at);
@@ -4433,6 +4560,8 @@ void TakeBackCommit(CommitJob& job)
     Assert(first < count);
     CoinsStore& store{job.blocks.front()->view->Store()};
     const auto [overwritten, unread]{WITH_LOCK(job.overwritten_mutex, return std::make_pair(std::move(job.overwritten), std::move(job.unread)))};
+    // Each block's inverse changes are filed at its own height, as its changes were: never below a block whose
+    // state the database may hold, so that a run that leaves them does not settle there.
     for (uint32_t n{count}; n > first; --n) {
         const uint32_t b{n - 1};
         StagedConnect& s{*job.blocks[b]};
@@ -4476,7 +4605,7 @@ void TakeBackCommit(CommitJob& job)
             }
             part.push_back({.outpoint = &outpoints.back(), .coin = &coin, .possible_overwrite = true});
         }
-        Assert(store.ApplyConfirmed(std::move(part)) == 0);
+        Assert(store.ApplyConfirmed(std::move(part), job.heights[b]) == 0);
     }
     LogInfo("A conflict in a commit, first in the block at height %d: %u blocks taken out of the store again, to be connected alone",
                job.heights[first], count - first);
@@ -4706,7 +4835,7 @@ bool Chainstate::PublishConnectTip(
                  Ticks<SecondsDouble>(m_chainman.time_connect_total),
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
         // The block's changes are in the store, whose best block moves to the block.
-        staged.view->ConfirmCommitted();
+        staged.view->ConfirmCommitted(pindexNew->nHeight);
         m_commits_ahead.fetch_sub(1);
     }
     const auto time_4{SteadyClock::now()};
@@ -5786,6 +5915,9 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
                             // GetRole() from BACKGROUND to NORMAL. Read per block, under this hold: a step that uses the
                             // window releases cs_main between blocks, and a snapshot activated meanwhile changes the role.
                             const kernel::ChainstateRole role{this->GetRole()};
+                            // Automatic pruning is left to the periodic write of this hold, which does not wait
+                            // for the run it needs under cs_main (FlushStateToDisk()). The flag is cleared on any
+                            // way out of the publication, before that periodic write.
                             bool tip_published{false};
                             if (WITH_LOCK(staged->sync->mutex, return staged->commit_failed)) {
                                 // Its commit met a conflict, which is no verdict on the block: as a block that
@@ -5793,6 +5925,8 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
                                 m_window_retry_serial = true;
                                 ++m_chainman.m_window_retries;
                             } else {
+                                m_prune_at_periodic_write = true;
+                                const std::unique_ptr<bool, decltype([](bool* flag) { *flag = false; })> clear_flag{&m_prune_at_periodic_write};
                                 tip_published = PublishConnectTip(state, *staged, role, step->disconnectpool, step->blocks_disconnected);
                             }
                             if (tip_published) step->sync->outputs.Release(staged->pindex->nHeight);
@@ -7366,7 +7500,7 @@ bool Chainstate::LoadChainTip()
     m_chainman.PublishTip();
     m_last_flushed_block = pindex;
     // The database is consistent with the tip (ReplayBlocks ran first): nothing is dirty, the written head is the tip.
-    CoinsStoreTip().InitWrittenHead(pindex->GetBlockHash());
+    CoinsStoreTip().InitWrittenHead(pindex->GetBlockHash(), pindex->nHeight);
     tip = m_chain.Tip();
 
     // nSequenceId is one of the keys used to sort setBlockIndexCandidates. Ensure all
@@ -8758,7 +8892,7 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
     // the store learns here, as LoadChainTip() tells it at start-up. Without it the store takes its written
     // height for 0 until a run commits, tags coins a disconnect restores with their creation heights, and a
     // run can settle the database below the base, from where no replay can roll it forward.
-    snapshot_chainstate.CoinsStoreTip().InitWrittenHead(snapshot_start_block->GetBlockHash());
+    snapshot_chainstate.CoinsStoreTip().InitWrittenHead(snapshot_start_block->GetBlockHash(), snapshot_start_block->nHeight);
 
     // Fake various pieces of CBlockIndex state:
     CBlockIndex* index = nullptr;

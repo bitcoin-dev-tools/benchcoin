@@ -261,6 +261,14 @@ void CCoinsViewDB::WriteRun(const std::vector<CoinWrite>& writes, const uint256&
     if (nearly_full) simulate_crash();
 }
 
+void CCoinsViewDB::WriteCoins(const std::vector<CoinWrite>& writes)
+{
+    CDBBatch batch(*m_db);
+    for (const CoinWrite& write : writes) PutCoin(batch, write);
+    LogDebug(BCLog::COINDB, "Writing %u coins outside a run (%.2f MiB)", (unsigned int)writes.size(), batch.ApproximateSize() / double(1_MiB));
+    m_db->WriteBatch(batch);
+}
+
 size_t CCoinsViewDB::EstimateSize() const
 {
     return m_db->EstimateSize(DB_COIN, uint8_t(DB_COIN + 1));

@@ -25,6 +25,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -39,7 +42,7 @@
  * up to INLINE (32) bytes, which covers P2PKH, P2SH and P2WPKH outputs as they are. The three standard outputs that
  * are longer are kept as their 32 bytes of key or hash, the kind saying what goes around them: P2WSH and P2TR (34
  * bytes) and P2PK with a compressed key (35). Any other longer script is on the heap. The coin's height is not here:
- * the entry has it, in the word it has for its flags. Nothing is lost: a Coin
+ * the entry knows it (CoinsStore::MadeHeight()), in the word it has for its own height. Nothing is lost: a Coin
  * converted to a StoredCoin and back, with its height, is the same coin. 40 bytes of no alignment, where a Coin is
  * 56 aligned to eight, so that an entry and its key pack without padding (CoinsStore::Map::Cell).
  */
@@ -210,14 +213,16 @@ static_assert(sizeof(StoredCoin) == 40 && alignof(StoredCoin) == 1);
  *    range of the database's keys, with one mutex per shard, held across the
  *    lookup, compare and update of one entry, so that several threads can
  *    mutate distinct entries at once.
- *  - A write-out run takes every entry that differs from the database
- *    (BeginWriteOut), streams them to the database a chunk at a time under
- *    its two-head marker (StreamWriteOut), each chunk becoming clean as it
- *    lands, and ends with the database at the tier's best block
- *    (CommitWriteOut).
- *  - Clean entries can be dropped on their own (DropClean): once a run has
- *    landed that is every entry.
- *  - A block's changes are made once the block is valid
+ *  - Every entry carries the height of its last change. A write-out run
+ *    takes the entries changed at or below a height bound (BeginWriteOut),
+ *    streams them to the database a chunk at a time under its two-head
+ *    marker (StreamWriteOut), each chunk becoming clean as it lands, and
+ *    ends by recording the head the database then holds (CommitWriteOut).
+ *    What stays in memory is the lag: the changes of the last blocks, among
+ *    which coins created and spent since the bound are never written at all.
+ *  - Clean entries can be evicted on their own (EvictClean), so the budget
+ *    is met before any dirty entry has to be written.
+ *  - A block's changes are made once the block is valid, at its height
  *    (ApplyConfirmed), by several threads on disjoint shards. A change that
  *    does not find the coin it expects is not made and is reported, and the
  *    caller takes the block's other changes back.
@@ -237,14 +242,40 @@ class CoinsStore : public CCoinsViewCache
 public:
     //! A write-out run between BeginWriteOut() and CommitWriteOut().
     struct WriteOutRun {
+        //! Coins a disconnect restored (KeepWritten()), handed to this run: written before anything else of
+        //! it and before its marker, as plain coins (CCoinsViewDB::WriteCoins()), by the run's owner and not
+        //! by StreamWriteOut(), which never reads them. An owner that cannot write them abandons the run
+        //! (AbandonWriteOut()) rather than stream it.
+        std::vector<CoinWrite> restored;
         //! The number of changes collected.
         size_t count{0};
         //! The tier's best block when the run was prepared: the marker's new head. Every write is the
         //! outpoint's value in that block's state.
         uint256 new_head;
-        //! The block whose state the database held before the run: the marker's old head.
+        //! The block whose state the database held before the run (the settled head of the previous run):
+        //! the marker's old head.
         uint256 old_head;
-        //! What the collected changes hold of the tier's memory.
+        //! Every change at or below this height is carried.
+        int bound_height{-1};
+        //! The height of new_head.
+        int head_height{-1};
+        //! The lowest change height among the dirty entries the run leaves behind, as far as collected.
+        int oldest_left{std::numeric_limits<int>::max()};
+        //! The height whose state the database holds once the run has landed: that of new_head when no
+        //! dirty change remains behind, else one below the oldest change that remains. At least
+        //! bound_height, since everything at or below the bound is carried. Known once every shard has
+        //! been collected.
+        int settled_height{-1};
+        //! The block at settled_height on the chain of new_head: the next run's old head. StreamWriteOut()
+        //! fills it in.
+        uint256 settled_head;
+        //! Whether the run drains the tier: the database is consistent with new_head afterwards and the
+        //! marker is replaced by the best block.
+        bool final{false};
+        //! For a run for memory, the target the eviction after it brings the tier down to. Its walk drops the
+        //! clean entries it passes by the eviction's rule (EvictOrSpare()), and while the tier is over the target
+        //! a written entry goes the same way as it settles.
+        std::optional<size_t> evict_to;
         size_t bytes{0};
     };
 
@@ -262,7 +293,7 @@ public:
     std::optional<Coin> PeekCoin(const COutPoint& outpoint) const override;
     bool HaveCoin(const COutPoint& outpoint) const override;
     uint256 GetBestBlock() const override;
-    //! A child cache's dirty entries become confirmed changes of this tier.
+    //! A child cache's dirty entries become confirmed changes of this tier at the current change height.
     void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) override;
 
     // CCoinsViewCache: changes one by one (the disconnect path, snapshot loading, tests).
@@ -270,12 +301,15 @@ public:
     bool HaveCoinInCache(const COutPoint& outpoint) const override;
     const Coin& AccessCoin(const COutPoint& outpoint) const override;
     void AddCoin(const COutPoint& outpoint, Coin&& coin, bool possible_overwrite) override;
-    //! Insert a coin known to be absent from the tier and the base (snapshot loading). Marked dirty, not fresh.
+    //! Insert a coin known to be absent from the tier and the base (snapshot loading). Marked dirty, not fresh,
+    //! and filed under the height it was made at: no run may stop at a bound among such coins.
     void EmplaceCoinInternalDANGER(const COutPoint& outpoint, Coin&& coin) override;
     bool SpendCoin(const COutPoint& outpoint, Coin* moveto = nullptr) override;
-    //! Write everything dirty synchronously through the base and drop every entry.
+    //! Write everything dirty synchronously through the base, as a final run, and drop every entry. The
+    //! coins disconnects restored are not among what it writes: the caller writes Restored() first.
     void Flush(bool reallocate_cache = true) override;
-    //! Write everything dirty synchronously through the base, as a run, and keep the entries clean.
+    //! Write everything dirty synchronously through the base, as a final run, and keep the entries clean.
+    //! As Flush(), the caller writes Restored() first.
     void Sync();
     /**
      * How the base takes its writes: the size of a batch (the database's batch size), and whether several
@@ -304,6 +338,22 @@ public:
     void Reset() noexcept override;
 
     // The tier's own interface.
+    //! Set the block and the height tagged onto the changes that follow. A disconnect does not move the
+    //! change height: its inverse changes take the height of the last block connected, never one below a
+    //! block whose state the database may hold, so that a run leaving them does not settle under it.
+    void SetBestBlock(const uint256& block_hash, int height);
+    //! The height of the tier's best block, for the paths that move it by hash alone (a disconnect's
+    //! flush); SetBestBlock(hash, height) sets it too. Distinct from the change height, which a reorg
+    //! leaves where the last connect set it while the best block moves.
+    void SetTierHeight(int height)
+    {
+        // Below the block the database holds, or is being brought to: the database holds changes the
+        // disconnect takes back, and no run may stop at a bound until a final one has carried them.
+        Assert(!m_run_in_flight);
+        if (height < m_written_height) m_fell_below_written = true;
+        m_tier_height = height;
+    }
+
     //! One of a block's changes, for ApplyConfirmed(): an unspent coin is the outpoint's creation, a spent one
     //! its spend. The outpoint and the coin stay where the caller has them, for the length of the call: a
     //! change is no copy of either.
@@ -341,11 +391,11 @@ public:
         //! database's coin (BaseCoin()).
         std::vector<const COutPoint*> unread;
     };
-    //! The changes of a block that validated, by several threads on disjoint shards. Returns
+    //! The changes of the block at `height`, which validated, by several threads on disjoint shards. Returns
     //! the conflicts: a spend whose coin is not there, or is another, and a create over a coin it may not
     //! overwrite. A change that is a conflict is not made, the others are; `report` names them, so that the
     //! caller can take the others back (with the inverse changes, as a disconnected block's).
-    uint32_t ApplyConfirmed(std::vector<Change>&& changes, ConfirmedReport* report = nullptr);
+    uint32_t ApplyConfirmed(std::vector<Change>&& changes, int height, ConfirmedReport* report = nullptr);
     size_t ShardCount() const { return m_shards.size(); }
     //! The database's coin under `outpoint`, whatever the tier holds.
     std::optional<Coin> BaseCoin(const COutPoint& outpoint) const { return base->GetCoin(outpoint); }
@@ -358,18 +408,39 @@ public:
     //! for it and the base no coin. One with `may` set is theirs to answer.
     void MayHave(std::span<const COutPoint> outpoints, std::vector<uint8_t>& may) const;
 
-    //! Drop every clean entry: the tier keeps what the database does not have.
-    void DropClean();
+    //! The lowest height bound whose write-out frees at least `bytes` of dirty entries, or the tip height if
+    //! all dirty entries together do not.
+    int BoundForBytes(size_t bytes, int tip_height) const;
+
+    //! Drop clean entries until the tier's usage is at most `target_bytes`, oldest first in each shard; an
+    //! entry read since it was last passed over gets a second chance.
+    void EvictClean(size_t target_bytes);
 
     /**
-     * Open a run that carries every dirty entry, under the marker (`new_head`, the block the database holds).
+     * Open a run that carries every dirty entry changed at or below `bound_height`, under the
+     * marker (`new_head`, the settled head of the previous run); `head_height` is new_head's height.
+     * `final` carries everything regardless of the bound. A run with nothing to carry still
+     * moves the settled head when the bound is above it; nullptr if there is nothing to carry and no
+     * head to move.
      *
      * What the marker promises: before the run the database holds the state at old_head; each write sets
      * an outpoint to its value at new_head; so a crash anywhere inside the run is repaired by undoing
      * old_head down to its fork with new_head and re-applying up to new_head (ReplayBlocks), which
-     * rewrites every outpoint the two states can differ in.
+     * rewrites every outpoint the two states can differ in. For the promise to hold at the next run, the
+     * settled head after this one must be a lower bound for that replay: a block at or below which the
+     * database holds every change, which is `settled_height` on new_head's chain. The bound names the
+     * oldest change carried, not that block. It is a lower bound and not a state the database holds whole: a coin
+     * created at or below it and spent above it cancels in the tier and never reaches the database, which
+     * any replay forward from it agrees with; a disconnect below the spend restores the coin, and the next
+     * run writes it first (KeepWritten()).
+     *
+     * One kind of write is not the outpoint's value at new_head: a confirmed create above the bound that
+     * owes the database an erase is written as that erase (CollectChunk()), also where it went over an
+     * unspent coin the database never had. The database then holds less than the state below the create,
+     * never a coin that state does not have, and the replay re-applies the create like every block above
+     * old_head.
      */
-    std::unique_ptr<WriteOutRun> BeginWriteOut(const uint256& new_head);
+    std::unique_ptr<WriteOutRun> BeginWriteOut(int bound_height, int head_height, const uint256& new_head, bool final);
     /**
      * Write the run through the base a chunk at a time, a chunk being one database batch of about
      * `batch_bytes` (the database's batch size): collect a chunk of dirty entries from the shards'
@@ -381,21 +452,38 @@ public:
      * is outstanding, and a collected entry is never erased before its chunk settles, which is what keeps
      * the pointers good.
      *
-     * The last write closes the marker: the database holds new_head's state.
+     * The last write closes the marker: a final run replaces it by the best block; any other rewrites
+     * it to (new_head, settled head), the pair the next run starts from, so that the marker on disk
+     * never names an old head below what the tier counts as written. `block_at` names the block at a
+     * height on new_head's chain (not needed for a final run).
      *
      * Takes shard locks and touches nothing else of the tier, so it may run on another thread than the
      * owner's. Throws what the base's WriteRun() throws; the run is then abandoned (AbandonWriteOut()).
      */
-    void StreamWriteOut(WriteOutRun& run, uint64_t batch_bytes = DEFAULT_DB_CACHE_BATCH);
-    //! The run has landed: its head is the database's state from now on.
+    void StreamWriteOut(WriteOutRun& run, const std::function<uint256(int)>& block_at, uint64_t batch_bytes = DEFAULT_DB_CACHE_BATCH);
+    //! Coins a disconnect restored that the database may never have held (see DisconnectTip()): the next
+    //! run writes them first, before its marker, and a forced flush before anything (TakeRestored()). The
+    //! database may hold them from now on, so none of them stays fresh: a later spend is written as an
+    //! erase rather than dropped.
+    void KeepWritten(std::vector<CoinWrite> restored);
+    //! The restored coins not yet handed to a run, for a caller that writes them itself (a forced flush).
+    std::vector<CoinWrite> TakeRestored() { return std::exchange(m_restored, {}); }
+    const std::vector<CoinWrite>& Restored() const { return m_restored; }
+    //! The run has landed: its settled head is the database's state from now on.
     void CommitWriteOut(const WriteOutRun& run);
     //! The run did not land (the node is going down). What it had collected counts as written in the tier and
     //! may be missing in the database, so the tier refuses every later run and flush (FlushFailed()).
     void AbandonWriteOut();
-    //! The block whose state the database holds, apart from the run in flight (null before any run).
+    //! The settled head: the block whose state the database holds, apart from the run in flight (null
+    //! before any run).
     const uint256& WrittenHead() const { return m_written_head; }
     //! At start-up, after the database was found or made consistent with `block_hash`: nothing is dirty.
-    void InitWrittenHead(const uint256& block_hash) { m_written_head = block_hash; }
+    void InitWrittenHead(const uint256& block_hash, int height)
+    {
+        m_written_head = block_hash;
+        m_written_height = height;
+        SetTierHeight(height);
+    }
     //! Whether a run is between BeginWriteOut() and CommitWriteOut().
     bool RunInFlight() const { return m_run_in_flight; }
     //! Whether a flush lost changes to a failed write. Nothing may be written after it (Flush()).
@@ -403,29 +491,43 @@ public:
 
 private:
     /**
-     * An entry is counted in its shard by its state: a dirty entry among those a write-out run carries; a
-     * run walks the shard's map.
+     * An entry is counted in its shard by its state: a dirty entry in the byte sum of its change height's
+     * span, where the write-out's bound is found, a clean one among the entries eviction may take; a
+     * write-out run and eviction walk the shard's map.
      *
-     * The flags, with whether the coin is spent, are the entry's state: what each flag means, which states
-     * there are and what leads from one to another is said in coins_entry_machine.h. The flags are written
-     * by Transit() and Enter() alone.
+     * The flags other than `referenced` and `apart`, with whether the coin is spent, are the entry's state:
+     * what each flag means, which states there are and what leads from one to another is said in
+     * coins_entry_machine.h, with what each change does to the height the entry is filed under. The flags
+     * and the height are written by Transit() and Enter() alone, `apart` by NoteApart() and DropApart().
      */
     struct Entry {
-        //! The height the coin was made at, which the coin does not hold: a block height, below
-        //! MAX_COIN_HEIGHT. It and the flags share one word, of one type for all, as a compiler that starts a
-        //! new unit where the type changes (MSVC) would not pack them. The coin follows the node in a cell
-        //! (Map::Cell, Stored()): a spent cell is a cell without it.
+        //! The height the entry is filed under, the write-out's age: the last change's as a rule, and an
+        //! earlier one's where that change is owed still, or where a change finds the entry dirty
+        //! (coins_entry::Height). A block height, below MAX_FILED_HEIGHT (Enter()). It is the height the coin
+        //! was made at as well, which the coin does not hold, unless `apart` says otherwise (MadeHeight()).
+        //! It and the flags share one word, of one type for all, as a compiler that starts a new unit where
+        //! the type changes (MSVC) would not pack them. The coin follows the node in a cell (Map::Cell,
+        //! Stored()): a spent cell is a cell without it.
         uint32_t height : 24 {0};
         uint32_t dirty : 1 {0};
         uint32_t fresh : 1 {0};
         uint32_t collected : 1 {0};
+        //! A lookup found the entry since eviction last passed over it.
+        uint32_t referenced : 1 {0};
+        //! The coin was made over an erase the database is owed still (coins_entry::OWED).
+        uint32_t owed : 1 {0};
         //! Out of its shard's counts: inserted just now, or while a change is made to it (Detach()).
         uint32_t detached : 1 {1};
         //! The entry lies in a spent cell (Map::SpentCell): it has no coin, and is spent. Its cell has no coin
         //! to be read (SpentEntry(), CoinUsage()).
         uint32_t spent_cell : 1 {0};
+        //! The coin was made at another height than the entry is filed under, which its shard has noted
+        //! (Shard::made_heights): a coin put back that the database holds, filed where it was put back, and a
+        //! coin over a change filed lower. Only a dirty entry with a coin is; with the entry out of its
+        //! shard's counts where the bit changes (DirtyBytes()).
+        uint32_t apart : 1 {0};
     };
-    static constexpr int MAX_COIN_HEIGHT{1 << 24};
+    static constexpr int MAX_FILED_HEIGHT{1 << 24};
     //! The huge page size the hint below is made for (x86-64's; elsewhere the hint is as harmless as none).
     static constexpr size_t HUGE_PAGE_BYTES{size_t{2} << 20};
     //! Memory of a multiple of HUGE_PAGE_BYTES, aligned to it, that the system is asked to back with huge
@@ -597,9 +699,11 @@ private:
         size_t size() const { return m_size; }
         size_t bucket_count() const { return m_bucket_count; }
         iterator end() const { return {}; }
-        iterator begin() const
+        iterator begin() const { return from(0); }
+        //! The first node of the first bucket at or after `first` that has one.
+        iterator from(size_t first) const
         {
-            for (size_t b{0}; b < m_bucket_count; ++b) {
+            for (size_t b{first}; b < m_bucket_count; ++b) {
                 if (m_buckets[b]) return {this, b, CellAt(m_buckets[b])};
             }
             return {};
@@ -813,9 +917,20 @@ private:
         size_t dirty_count GUARDED_BY(mutex){0};
         size_t entries GUARDED_BY(mutex){0};
         size_t buckets GUARDED_BY(mutex){0};
+        //! The dirty entries' byte sums by span of change heights (SpanOf()), what writing each span out frees
+        //! (DirtyBytes() of each entry), empty when the shard has none: they find the span a write-out's bound
+        //! lies in.
+        std::vector<int64_t> dirty_spans GUARDED_BY(mutex);
+        //! Where eviction's sweep of the map stands, a bucket: a clean entry found since the last sweep keeps
+        //! its place once (`referenced`), as a clock.
+        size_t clock GUARDED_BY(mutex){0};
         //! Counts the times a write-out settled entries of this shard, or a flush emptied it: an unlocked
         //! read of the base that started before the count moved may predate what was written.
         uint64_t settles GUARDED_BY(mutex){0};
+        //! The heights the coins of the entries filed apart from them were made at (Entry::apart), by
+        //! outpoint. Empty but for what a disconnect put back and what was made over an unwritten change,
+        //! until a run has written them.
+        std::map<COutPoint, uint32_t> made_heights GUARDED_BY(mutex);
     };
     /**
      * The tier's totals: its memory usage, its entries and its dirty entries. The owner asks for them
@@ -826,7 +941,8 @@ private:
      * under way.
      */
     struct alignas(64) Totals {
-        //! As DynamicMemoryUsage() reports it: the maps' nodes and bucket arrays, and the coins' own memory.
+        //! As DynamicMemoryUsage() reports it: the maps' nodes and bucket arrays, the shards' arrays of
+        //! dirty span sums and heights noted apart, and the coins' own memory.
         std::atomic<int64_t> bytes{0};
         std::atomic<int64_t> entries{0};
         std::atomic<int64_t> dirty{0};
@@ -835,6 +951,16 @@ private:
     //! The calling thread's stripe.
     Totals& MyTotals() const;
     size_t SumTotals(std::atomic<int64_t> Totals::* field) const;
+    /**
+     * How many change heights share one byte sum of a shard's dirty entries (Shard::dirty_spans), as a power
+     * of two. While nothing is written out the dirty entries' heights cover every height since the last
+     * write, a few entries to a shard for each: a sum for every height would give each shard an array as long
+     * as that range. An entry keeps its height, and whoever needs heights apart inside a span reads them there.
+     */
+    static constexpr int DIRTY_SPAN_BITS{10};
+    static size_t SpanOf(int height) { return static_cast<size_t>(std::max(height, 0)) >> DIRTY_SPAN_BITS; }
+    //! Give the shard's array of dirty span sums back: it has no dirty entry left.
+    void FreeDirtySpans(Shard& shard) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! The memory of a shard's coins grows or shrinks.
     void AddUsage(Shard& shard, int64_t bytes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     void SubUsage(Shard& shard, size_t bytes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex) { AddUsage(shard, -static_cast<int64_t>(bytes)); }
@@ -842,10 +968,13 @@ private:
     Shard& ShardFor(const COutPoint& outpoint) const { return m_shards[ShardIndex(outpoint)]; }
     //! What a dirty entry counts for in the tier's usage, as DynamicMemoryUsage() measures it.
     static int64_t DirtyBytes(const Entry& entry);
-    //! Take the entry out of its shard's counts, before a change of it.
+    //! Take the entry out of its shard's counts. Before any change of its coin or height, which its span's
+    //! byte sum depends on.
     void Detach(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! Count a detached entry as its state calls for.
     void Attach(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! A lookup found the entry.
+    static void Reference(Entry& entry) { if (!entry.referenced) entry.referenced = true; }
     using State = coins_entry::State;
     using Event = coins_entry::Event;
     //! Whether the entry is spent: in a spent cell, or with its coin spent.
@@ -859,39 +988,81 @@ private:
     }
     static StoredCoin& Stored(Entry& entry) { return const_cast<StoredCoin&>(Stored(std::as_const(entry))); }
     static bool SpentEntry(const Entry& entry) { return entry.spent_cell || Stored(entry).IsSpent(); }
+    //! A coin put over the entry and filed under `height` owes the database the entry's erase
+    //! (Event::CoinOverErase): the entry is dirty, spent and filed lower, an erase the database does not have
+    //! yet, which a run bounded below the coin still writes (CollectChunk()).
+    static bool OwesErase(const Entry& entry, int height) { return entry.dirty && SpentEntry(entry) && entry.height < height; }
     //! The memory of the entry's coin beside its cell (none in a spent cell).
     static size_t CoinUsage(const Entry& entry) { return entry.spent_cell ? 0 : Stored(entry).DynamicMemoryUsage(); }
+    //! The height the entry's coin was made at: the one the entry is filed under, unless noted apart.
+    static uint32_t MadeHeight(const Shard& shard, const Node& node) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex)
+    {
+        if (!node.second.apart) return node.second.height;
+        const auto made{shard.made_heights.find(node.first)};
+        Assert(made != shard.made_heights.end());
+        return made->second;
+    }
     //! The entry's coin as a Coin (empty where the coin is spent). Not of an entry in a spent cell.
-    static Coin CoinOf(const Node& node) { return Stored(node.second).ToCoin(node.second.height); }
+    static Coin CoinOf(const Shard& shard, const Node& node) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex)
+    {
+        return Stored(node.second).ToCoin(MadeHeight(shard, node));
+    }
+    //! The coin written into a detached entry was made at `made`: noted where the entry is filed elsewhere.
+    void NoteApart(Shard& shard, Node& node, int made) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! A detached entry's coin goes, or the entry is filed under its coin's height: nothing is noted of it.
+    void DropApart(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! The entry's state: its flags, and whether its coin is spent.
     static State StateOf(const Entry& entry)
     {
         using namespace coins_entry;
-        return static_cast<State>((entry.dirty ? DIRTY : 0) | (entry.fresh ? FRESH : 0) | (entry.collected ? COLLECTED : 0) | (SpentEntry(entry) ? SPENT : 0));
+        return static_cast<State>((entry.dirty ? DIRTY : 0) | (entry.fresh ? FRESH : 0) | (entry.collected ? COLLECTED : 0) |
+                                  (entry.owed ? OWED : 0) | (SpentEntry(entry) ? SPENT : 0));
     }
     //! Put the entry in the state `to`, which the machine answered and which the entry's coin agrees
-    //! with. An event the machine refuses is a defect of the store's logic, and stops the node here.
-    static void Enter(Entry& entry, State to)
+    //! with, and file it under `height`, which the machine answered as well. An event the machine refuses
+    //! is a defect of the store's logic, and stops the node here. The span sums are by height: an entry
+    //! changes its height out of its shard's counts (Detach()).
+    static void Enter(Entry& entry, State to, int height)
     {
         using namespace coins_entry;
         Assert(to != REFUSED);
         Assert(static_cast<bool>(to & SPENT) == SpentEntry(entry));
+        Assert(height == entry.height || entry.detached);
+        Assert(height >= 0 && height < MAX_FILED_HEIGHT);
+        entry.height = static_cast<uint32_t>(height);
         entry.dirty = (to & DIRTY) != 0;
         entry.fresh = (to & FRESH) != 0;
         entry.collected = (to & COLLECTED) != 0;
+        entry.owed = (to & OWED) != 0;
     }
-    //! `event` happened to the entry, which was in `from` before and has its coin as the event leaves it. With
-    //! the entry out of its shard's counts where the event changes how it is counted (Detach()).
-    static void Transit(Entry& entry, State from, Event event) { Enter(entry, coins_entry::Next(from, event)); }
-    //! The same for an event that leaves the entry's coin spent or unspent as it was.
-    static void Transit(Entry& entry, Event event) { Transit(entry, StateOf(entry), event); }
-    //! Collect the shard's dirty entries into `writes` and `nodes` until `size`, about what the collected
-    //! changes come to in a database batch, reaches `limit`.
+    //! `event` happened to the entry at `height` (the change's or the coin's, as the event has it). The entry was in `from` before and has its coin as the event leaves it. With the
+    //! entry out of its shard's counts where the event changes how it is counted (Detach()).
+    static void Transit(Entry& entry, State from, Event event, int height)
+    {
+        using namespace coins_entry;
+        Enter(entry, Next(from, event), NextHeight(HeightRule(from, event), from, entry.height, height));
+    }
+    //! The same for an event that has no height and leaves the entry where it is filed, its coin spent or
+    //! unspent as it was.
+    static void Transit(Entry& entry, Event event)
+    {
+        const State from{StateOf(entry)};
+        Assert(coins_entry::HeightRule(from, event) == coins_entry::Height::Keep);
+        Enter(entry, coins_entry::Next(from, event), entry.height);
+    }
+    //! Collect the shard's dirty entries at or below the run's bound into `writes` and `nodes` until
+    //! `size`, about what the collected changes come to in a database batch, reaches `limit`; note the
+    //! oldest change height left behind. Of a coin above the bound that was made over an erase the database
+    //! is owed (Entry::owed), the erase is written.
     void CollectChunk(Shard& shard, WriteOutRun& run, uint64_t limit, uint64_t& size, std::vector<CoinWrite>& writes, std::vector<Node*>& nodes) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
-    //! A collected entry's value is in the database: clean (erased when spent), unless changed since.
-    void SettleNode(Shard& shard, Node& node) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! The eviction's rule for a clean entry: dropped, unless it was read since it was last passed over, which
+    //! keeps it once. Returns whether it went.
+    void EvictOrSpare(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! A collected entry's value is in the database: clean (erased when spent), unless changed since. With
+    //! `drop`, a clean coin goes by the eviction's rule.
+    void SettleNode(Shard& shard, Node& node, bool drop = false) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! What a lookup has of an entry it found, with the shard held: a copy of the coin, if there is one.
-    static std::optional<Coin> SeenCoin(const Node& node);
+    static std::optional<Coin> SeenCoin(const Shard& shard, Node& node) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     /**
      * Visit the shards of `count` items, `key(i)` being item i's outpoint: `work(shard, items, hashes)` runs
      * once for every shard that has any, with its lock held, the buckets and nodes of its items asked for
@@ -904,7 +1075,7 @@ private:
     void EraseEntry(Shard& shard, Map::iterator it) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! Write a coin made at `made` into an entry, inserted just now (the map's growth is counted here) or there
     //! before: out of its shard's counts and into a cell where it was there, then `assign(coin)` writes the coin
-    //! and answers the event, and the entry is counted again as its state calls for.
+    //! and answers the event and its height, and the entry is counted again as its state calls for.
     template <typename Assign>
     void Refile(Shard& shard, Map::iterator it, bool inserted, int made, Assign assign) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
     //! Erase an entry that is out of its shard's counts and whose coin's usage is taken off the books already.
@@ -920,12 +1091,29 @@ private:
     void WriteWipeBatch(const Wipe& wipe, WipeWorker& worker) NO_THREAD_SAFETY_ANALYSIS;
     //! The map's size or bucket count may have changed: count the difference into the totals.
     void Resized(Shard& shard) const EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
-    //! The create of one entry with the shard held: ApplyConfirmed()'s and AddCoin()'s. The entry is the
-    //! outpoint's, `inserted` if it was not there before. A create over a coin it may not overwrite never comes
-    //! here: ApplyConfirmed() reports it as a conflict instead, and AddCoin() throws.
-    void CreateLocked(Shard& shard, Map::iterator it, bool inserted, Coin&& coin, const CScript* script, bool possible_overwrite) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
-    //! The spend of an entry, its coin moved to `moveto` where given.
-    void SpendLocked(Shard& shard, Map::iterator it, Coin* moveto = nullptr) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! The create and spend of one entry, at `height`, with the shard held: ApplyConfirmed()'s, and AddCoin()'s
+    //! create at the coin's tag (TagFor()). The entry is the outpoint's, `inserted` if it was not there before. A
+    //! create over a coin it may not overwrite never comes here: ApplyConfirmed() reports it as a conflict
+    //! instead, and AddCoin() throws.
+    void CreateLocked(Shard& shard, Map::iterator it, bool inserted, Coin&& coin, const CScript* script, bool possible_overwrite, int height) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+    //! The spend of an entry at `height`, its coin moved to `moveto` where given.
+    void SpendEntryAt(Shard& shard, Map::iterator it, int height, Coin* moveto = nullptr) EXCLUSIVE_LOCKS_REQUIRED(shard.mutex);
+
+    /**
+     * The change height an unspent coin arriving one by one is tagged with (AddCoin(), BatchWrite()). A coin
+     * restored by a disconnect (the change height is then the last connected block's) that was created above
+     * the settled height is not in the database. It keeps its creation height: a run bounded below its
+     * creation leaves it and the settled head below its creating block, which a replay then applies again,
+     * and a run bounded at or above its creation writes it. Tagged with the change height, a run bounded
+     * between the two would settle the database above its creation without it. Any other coin takes the
+     * change height. Where the entry is dirty already, it stays filed under
+     * the height of the earlier change if that is lower (coins_entry::Height::Oldest), and where that change
+     * is an erase the database is still owed, the coin owes it in turn (OwesErase()).
+     */
+    int TagFor(const Coin& coin) const
+    {
+        return static_cast<int>(coin.nHeight) > m_written_height ? static_cast<int>(coin.nHeight) : m_change_height;
+    }
 
     //! The salted hash of an outpoint, one salt for all of a store's shards: a batch hashes its keys before it
     //! takes a shard.
@@ -935,10 +1123,19 @@ private:
     mutable std::vector<Shard> m_shards;
     mutable std::array<Totals, TOTALS_STRIPES> m_totals;
     mutable uint256 m_tier_block_hash;
+    int m_change_height{0};
+    int m_tier_height{-1};
     uint256 m_written_head;
+    int m_written_height{-1};
     bool m_run_in_flight{false};
     //! A flush lost changes to a failed write (Flush()). The run it began never ends.
     bool m_flush_failed{false};
+    //! The tier's block has been below the written head since the last final run began (a disconnect), or
+    //! coins were put in without their blocks (EmplaceCoinInternalDANGER()): every run is final, whatever
+    //! its caller asked for (BeginWriteOut()).
+    bool m_fell_below_written{false};
+    //! Restored coins for the next run (KeepWritten()); the owner's alone.
+    std::vector<CoinWrite> m_restored;
 
     //! See SetBaseWrites().
     uint64_t m_batch_bytes{DEFAULT_DB_CACHE_BATCH};
@@ -973,8 +1170,8 @@ public:
 
 /**
  * The view a block is connected into: a cache over the store (the block's own changes for the
- * core's lookups and references) whose changes are committed to the store once the block is valid
- * (CoinsStore::ApplyConfirmed()). A block that fails leaves nothing in the store.
+ * core's lookups and references) whose changes are committed to the store once the block is valid, as
+ * the changes of its height (CoinsStore::ApplyConfirmed()). A block that fails leaves nothing in the store.
  */
 class BlockApplyView final : public CCoinsViewCache
 {
@@ -1026,7 +1223,7 @@ public:
     //! A commit made the view's changes in the store: the view is emptied.
     void ChangesCommitted();
     //! The block is committed and published: the store's best block moves to it. The view is reset.
-    void ConfirmCommitted();
+    void ConfirmCommitted(int height);
     //! One change of a window block, as its commit needs it once the view is emptied: a spend names the
     //! input's outpoint in the block and the coin spent (`n` its height twice plus the coinbase flag), a
     //! create the transaction in the block and its output `n`, from which the commit makes the coin. The

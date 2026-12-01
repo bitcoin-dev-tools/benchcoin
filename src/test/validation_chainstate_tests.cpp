@@ -31,6 +31,7 @@
 #include <uint256.h>
 #include <undo.h>
 #include <util/check.h>
+#include <util/strencodings.h>
 #include <util/string.h>
 #include <util/threadpool.h>
 #include <util/time.h>
@@ -199,6 +200,101 @@ BOOST_FIXTURE_TEST_CASE(chainstate_update_tip, TestChain100Setup)
     // validation chain.
     BOOST_CHECK(block_added);
     BOOST_CHECK_EQUAL(curr_tip, get_notify_tip());
+}
+
+//! A coin created at or below the height the coins database settled at and spent above it, before a run carried
+//! it, cancels in the young tier: the database never holds it, although it is alive at that height. A
+//! disconnect of the spend restores it. However the write-out runs after that are bounded, the database must
+//! then hold the coin, or be settled below its creation, where a replay creates it again.
+BOOST_FIXTURE_TEST_CASE(disconnect_restores_a_coin_the_database_never_held, TestChain100Setup)
+{
+    ChainstateManager& chainman{*Assert(m_node.chainman)};
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    const CScript script{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+    // A write-out run bounded at `bound` (unless it must be final), started as FlushStateToDisk() starts one and
+    // waited for.
+    const auto run_to{[&](int bound) {
+        LOCK(::cs_main);
+        BlockValidationState run_state;
+        BOOST_REQUIRE(chainstate.StartWriteOutRun(run_state, bound, /*final=*/false));
+        chainstate.SettleWriteOut();
+    }};
+
+    WITH_LOCK(::cs_main, chainstate.ForceFlushStateToDisk());
+    const int base{WITH_LOCK(::cs_main, return chainstate.m_chain.Height())};
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainstate.CoinsStoreTip().WrittenHead() == chainstate.m_chain.Tip()->GetBlockHash()));
+
+    // X is created in base+1 and spent in base+5.
+    const CMutableTransaction create{CreateValidMempoolTransaction(m_coinbase_txns[0], 0, 1, coinbaseKey, script, 49 * COIN, /*submit=*/false)};
+    CreateAndProcessBlock({create}, script);
+    const COutPoint coin{create.GetHash(), 0};
+    for (int i{0}; i < 3; ++i) CreateAndProcessBlock({}, script);
+    const CMutableTransaction spend{CreateValidMempoolTransaction(MakeTransactionRef(create), 0, base + 1, coinbaseKey, script, 48 * COIN, /*submit=*/false)};
+    const CBlock spend_block{CreateAndProcessBlock({spend}, script)};
+    CreateAndProcessBlock({}, script);
+
+    // A run bounded at base+2: X was created and spent inside the lag, so it cancels; the database settles
+    // at base+2 without it.
+    run_to(base + 2);
+    {
+        LOCK(::cs_main);
+        BOOST_REQUIRE(chainstate.CoinsStoreTip().WrittenHead() == chainstate.m_chain[base + 2]->GetBlockHash());
+        BOOST_REQUIRE(!chainstate.CoinsDB().HaveCoin(coin));
+    }
+
+    // The spend is disconnected (the fork is at base+4): X is alive again.
+    CBlockIndex* const spend_index{WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(spend_block.GetHash()))};
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, spend_index));
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainstate.CoinsTip().HaveCoin(coin)));
+
+    // A run bounded between the settled height and the fork.
+    run_to(base + 3);
+    LOCK(::cs_main);
+    chainman.m_blockman.SettleUndoWrites();
+    const CBlockIndex* const written{chainman.m_blockman.LookupBlockIndex(chainstate.CoinsStoreTip().WrittenHead())};
+    BOOST_REQUIRE(written);
+    BOOST_CHECK_MESSAGE(chainstate.CoinsDB().HaveCoin(coin) || written->nHeight < base + 1,
+                        "the database settled at " << written->nHeight << " without the restored coin");
+}
+
+//! A disconnect writes the coins it restores only on the written head's own chain. With the written head on
+//! another branch, a restored coin may come from a block that no chain the database can be replayed to holds:
+//! written, it would stay in the database after a crash as a coin nothing created.
+BOOST_FIXTURE_TEST_CASE(disconnect_writes_no_coin_of_another_branch, TestChain100Setup)
+{
+    ChainstateManager& chainman{*Assert(m_node.chainman)};
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    const CScript script{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+
+    // The database is written at the tip, block T, two blocks up so that the fork can spend a coinbase.
+    mineBlocks(2);
+    WITH_LOCK(::cs_main, chainstate.ForceFlushStateToDisk());
+    CBlockIndex* const tip{WITH_LOCK(::cs_main, return chainstate.m_chain.Tip())};
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainstate.CoinsStoreTip().WrittenHead()) == tip->GetBlockHash());
+
+    // A fork from T-1: T' creates a coin Y that T'+1 spends.
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, tip));
+    const CMutableTransaction create{CreateValidMempoolTransaction(m_coinbase_txns[0], 0, 1, coinbaseKey, script, 49 * COIN, /*submit=*/false)};
+    const CBlock fork1{CreateAndProcessBlock({create}, script)};
+    const COutPoint y{create.GetHash(), 0};
+    const CMutableTransaction spend{CreateValidMempoolTransaction(MakeTransactionRef(create), 0, tip->nHeight, coinbaseKey, script, 48 * COIN, /*submit=*/false)};
+    CreateAndProcessBlock({spend}, script);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), tip->nHeight + 1);
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainstate.CoinsStoreTip().WrittenHead()) == tip->GetBlockHash());
+    // T'+1 and T' are disconnected: Y comes back with T'+1's disconnect, then goes with T''s.
+    CBlockIndex* const fork1_index{WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(fork1.GetHash()))};
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, fork1_index));
+    LOCK(::cs_main);
+    chainman.m_blockman.SettleUndoWrites();
+    BOOST_CHECK(!chainstate.CoinsTip().HaveCoin(y));
+    // The coins the next run writes before its marker: Y, created at the written height but on T''s branch,
+    // is not among them.
+    const auto restored{chainstate.CoinsStoreTip().TakeRestored()};
+    BOOST_CHECK_MESSAGE(std::none_of(restored.begin(), restored.end(), [&](const CoinWrite& write) { return write.outpoint == y; }),
+                        "a coin of a branch the written head is not on is to be written");
+    BOOST_CHECK(!chainstate.CoinsDB().HaveCoin(y));
 }
 
 //! A block index write records a block whose undo write is still queued with the undo data it is getting, so
@@ -497,6 +593,95 @@ BOOST_FIXTURE_TEST_CASE(undo_read_from_a_copied_position, TestChain100Setup)
     BOOST_REQUIRE_EQUAL(by_pos.vtxundo.size(), 1U);
     BOOST_CHECK((HashWriter{} << by_pos).GetHash() == (HashWriter{} << by_index).GetHash());
     BOOST_CHECK(!blockman.ReadBlockUndo(wrong_parent, pos, tip->GetBlockHash()));
+}
+
+//! A chain whose every connected block starts a write-out run.
+struct WriteOutEveryBlockSetup : TestChain100Setup {
+    WriteOutEveryBlockSetup() : TestChain100Setup{ChainType::REGTEST, {.extra_args = {"-test=write_out_every_block"}}} {}
+};
+
+//! A run between the disconnects of one reorganisation never settles below the written head. Here a block above
+//! the written head W spends a coin the database holds and is invalidated (the coin is put back), another block
+//! takes its place, and one invalidation goes down below W, a run starting after each disconnect. Filed at the
+//! fork, the coins put back would let the run after the first disconnect carry one and leave the other, and
+//! settle the database below W while it holds W's state: the next disconnect would then not count as below the
+//! written head, and a crash inside the next run would leave W's coins after the replay.
+BOOST_FIXTURE_TEST_CASE(no_run_between_disconnects_settles_below_the_written_head, WriteOutEveryBlockSetup)
+{
+    ChainstateManager& chainman{*Assert(m_node.chainman)};
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    const CScript script{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+    // One block more, so that two coinbases are mature at W+1.
+    CreateAndProcessBlock({}, script);
+    WITH_LOCK(::cs_main, chainstate.ForceFlushStateToDisk());
+    const int written{WITH_LOCK(::cs_main, return chainstate.m_chain.Height())};
+
+    // W+1 spends a coin the database holds and is invalidated: the coin is put back.
+    const CMutableTransaction spend_p{CreateValidMempoolTransaction(m_coinbase_txns[0], 0, 1, coinbaseKey, script, 49 * COIN, /*submit=*/false)};
+    const CBlock first{CreateAndProcessBlock({spend_p}, script)};
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), written + 1);
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(first.GetHash()))));
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), written);
+    // Another W+1 spends another such coin (with another fee, so that its coinbase is not the first one's).
+    const CMutableTransaction spend_q{CreateValidMempoolTransaction(m_coinbase_txns[1], 0, 2, coinbaseKey, script, 48 * COIN, /*submit=*/false)};
+    CreateAndProcessBlock({spend_q}, script);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), written + 1);
+
+    // Every run that lands while the chain goes down below W.
+    int landed{0}, below{0};
+    DebugLogHelper runs{"Coins write-out run landed", [&](const std::string* line) {
+        if (!line) return false;
+        ++landed;
+        if (line->find(", final") != std::string::npos) return false;
+        const size_t at{line->find("settled at height ")};
+        if (at != std::string::npos && *Assert(ToIntegral<int>(util::TrimStringView(std::string_view{*line}.substr(at + 18)))) < written) ++below;
+        return false;
+    }};
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, WITH_LOCK(::cs_main, return chainstate.m_chain[written - 1])));
+    BOOST_CHECK_GT(landed, 0);
+    BOOST_CHECK_EQUAL(below, 0);
+}
+
+//! A block whose write-out fails does not become the tip, and is not announced: the write is made before
+//! the tip moves.
+BOOST_FIXTURE_TEST_CASE(failed_write_out_leaves_the_tip, WriteOutEveryBlockSetup)
+{
+    struct Recorder final : CValidationInterface {
+        std::atomic<int> connected{0};
+        std::atomic<int> tips{0};
+        void BlockConnected(const kernel::ChainstateRole&, const std::shared_ptr<const CBlock>&, const CBlockIndex*) override { ++connected; }
+        void UpdatedBlockTip(const CBlockIndex*, const CBlockIndex*, bool) override { ++tips; }
+    };
+    ChainstateManager& chainman{*Assert(m_node.chainman)};
+    Chainstate& chainstate{chainman.ActiveChainstate()};
+    BOOST_REQUIRE(chainman.m_options.test_write_out_every_block);
+    const CBlockIndex* const old_tip{WITH_LOCK(::cs_main, return chainstate.m_chain.Tip())};
+
+    // The block is stored, and not connected yet.
+    const auto block{std::make_shared<const CBlock>(CreateBlock({}, CScript() << OP_TRUE))};
+    BlockValidationState state;
+    CBlockIndex* index{nullptr};
+    bool new_block{false};
+    BOOST_REQUIRE(WITH_LOCK(::cs_main, return chainman.AcceptBlock(block, state, &index, /*fRequested=*/true, /*dbp=*/nullptr, &new_block, /*min_pow_checked=*/true)));
+    BOOST_REQUIRE(new_block && index);
+
+    // Its block file cannot be opened from here on: the run its connection starts fails where it syncs the
+    // file.
+    const fs::path file{WITH_LOCK(::cs_main, return chainman.m_blockman.GetBlockPosFilename(index->GetBlockPos()))};
+    BOOST_REQUIRE(fs::remove(file));
+    BOOST_REQUIRE(fs::create_directory(file));
+
+    const auto recorder{std::make_shared<Recorder>()};
+    m_node.validation_signals->RegisterSharedValidationInterface(recorder);
+    BOOST_CHECK(!chainstate.ActivateBestChain(state, block));
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    m_node.validation_signals->UnregisterSharedValidationInterface(recorder);
+
+    BOOST_CHECK_EQUAL(m_node.exit_status.load(), EXIT_FAILURE);
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainstate.m_chain.Tip()) == old_tip);
+    BOOST_CHECK_EQUAL(recorder->connected.load(), 0);
+    BOOST_CHECK_EQUAL(recorder->tips.load(), 0);
 }
 
 //! Drives a step of the connect window one block at a time, with nothing added to the node: the connect
@@ -810,7 +995,8 @@ BOOST_FIXTURE_TEST_CASE(window_step_block_by_block, WindowSummarySetup)
 }
 
 //! The write-out that only a step of the window makes: the periodic one, started in the hold that published
-//! a block and waited for once cs_main is released. When it fails the step ends where the run was waited for: the
+//! a block and waited for once cs_main is released. (The write-out before the tip moves is the tip's, which
+//! failed_write_out_leaves_the_tip covers.) When it fails the step ends where the run was waited for: the
 //! block that started it is the tip and was announced (the periodic write follows the tip's notification),
 //! no block above it is published, and the pass fails.
 BOOST_FIXTURE_TEST_CASE(failed_periodic_write_out_ends_a_window_step, WindowStepSetup)
@@ -1626,6 +1812,15 @@ BOOST_FIXTURE_TEST_CASE(interrupt_ends_a_window_step_at_a_published_block, Windo
     CheckStepOver();
 }
 
+//! The order of a reorganisation's announcements with a write-out run started at every block, inside the
+//! reorganisation's step too: a run's settle of the effects queue must not hand on the connected blocks'
+//! signals before the re-added transactions'.
+BOOST_FIXTURE_TEST_CASE(reorg_announcement_order_survives_a_run_in_the_step, WriteOutEveryBlockSetup)
+{
+    BOOST_REQUIRE(m_node.chainman->m_options.test_write_out_every_block);
+    CheckReorgAnnouncementOrder(*this);
+}
+
 //! The same with the periodic write-out due: mempool acceptance makes no write-out check between two of the
 //! transactions a reorganisation adds back, which would settle the effects queue and hand on the connected
 //! blocks' signals before the second transaction's.
@@ -1633,6 +1828,11 @@ BOOST_FIXTURE_TEST_CASE(reorg_announcement_order_survives_a_periodic_write, Test
 {
     CheckReorgAnnouncementOrder(*this, /*periodic_due=*/true);
 }
+BOOST_FIXTURE_TEST_CASE(reorg_announcement_order_survives_a_periodic_write_and_runs, WriteOutEveryBlockSetup)
+{
+    CheckReorgAnnouncementOrder(*this, /*periodic_due=*/true);
+}
+
 //! The same with the pinned blocks over their limit once the reorganisation has connected its first block.
 //! The step does not wait there for the signals to leave, as a step that extends the tip does: the wait hands
 //! on the signals that are ready, and the first block would be announced before the transactions.

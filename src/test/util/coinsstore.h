@@ -38,15 +38,16 @@ struct OwnedChange {
     bool known_coin{false};
 };
 
-//! CoinsStore::ApplyConfirmed() of `changes`: the number of conflicts. A report names the outpoints in `changes`.
-inline uint32_t ApplyConfirmed(CoinsStore& store, std::vector<OwnedChange>& changes, CoinsStore::ConfirmedReport* report = nullptr)
+//! CoinsStore::ApplyConfirmed() of `changes` as the changes of the block at `height`: the number of
+//! conflicts. A report names the outpoints in `changes`.
+inline uint32_t ApplyConfirmed(CoinsStore& store, int height, std::vector<OwnedChange>& changes, CoinsStore::ConfirmedReport* report = nullptr)
 {
     std::vector<CoinsStore::Change> refs;
     refs.reserve(changes.size());
     for (OwnedChange& change : changes) {
         refs.push_back({.outpoint = &change.outpoint, .coin = &change.coin, .possible_overwrite = change.possible_overwrite, .known_coin = change.known_coin});
     }
-    return store.ApplyConfirmed(std::move(refs), report);
+    return store.ApplyConfirmed(std::move(refs), height, report);
 }
 
 #endif // BITCOIN_TEST_UTIL_COINSSTORE_H

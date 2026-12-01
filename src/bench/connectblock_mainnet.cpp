@@ -231,7 +231,7 @@ void ConnectBlockMainnetTipStore(benchmark::Bench& bench)
     const BlockValidationContext ctx{data.Context(/*check_scripts=*/false)};
     const auto pool{FetchPool()};
     CoinsStore store{&CoinsViewEmpty::Get()};
-    store.SetBestBlock(data.block.hashPrevBlock);
+    store.SetBestBlock(data.block.hashPrevBlock, BLOCK_HEIGHT - 1);
     {
         CCoinsViewCache seed{&store};
         data.AddPrevouts(seed);
@@ -254,8 +254,9 @@ void ConnectBlockMainnetTipStore(benchmark::Bench& bench)
                                    /*just_check=*/false, state, result)};
         assert(ok);
         CommitConnectedBlock(view, data.block, result.undo, BLOCK_HEIGHT);
-        view.ConfirmCommitted();
+        view.ConfirmCommitted(BLOCK_HEIGHT);
         Disconnect(data, std::move(result.undo), store);
+        store.SetTierHeight(BLOCK_HEIGHT - 1);
     });
 }
 

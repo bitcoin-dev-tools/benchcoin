@@ -1,0 +1,2 @@
+dbcache=32000MiB: 29 min (nightly median of 7: 35 min, 2026-11-23 to 2026-12-02) -> +18.4% faster
+- dbcache=450MiB: 27 min (nightly median of 7: 34 min, 2026-11-23 to 2026-12-02) -> +20.7% faster

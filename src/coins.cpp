@@ -182,6 +182,16 @@ bool CCoinsViewCache::HaveCoin(const COutPoint& outpoint) const
     return (it != cacheCoins.end() && !it->second.coin.IsSpent());
 }
 
+bool CCoinsViewCache::HaveAnyOutput(std::span<const CTransactionRef> txs) const
+{
+    for (const auto& tx : txs) {
+        for (uint32_t o{0}; o < tx->vout.size(); ++o) {
+            if (HaveCoin(COutPoint{tx->GetHash(), o})) return true;
+        }
+    }
+    return false;
+}
+
 bool CCoinsViewCache::HaveCoinInCache(const COutPoint &outpoint) const {
     CCoinsMap::const_iterator it = cacheCoins.find(outpoint);
     return (it != cacheCoins.end() && !it->second.coin.IsSpent());
@@ -298,6 +308,16 @@ void CCoinsViewCache::Reset() noexcept
     cachedCoinsUsage = 0;
     m_dirty_count = 0;
     SetBestBlock(uint256::ZERO);
+}
+
+void CCoinsViewCache::TraceUncache(const COutPoint& outpoint, uint32_t height, CAmount value, bool coinbase)
+{
+    TRACEPOINT(utxocache, uncache,
+           outpoint.hash.data(),
+           (uint32_t)outpoint.n,
+           height,
+           (int64_t)value,
+           coinbase);
 }
 
 void CCoinsViewCache::Uncache(const COutPoint& hash)

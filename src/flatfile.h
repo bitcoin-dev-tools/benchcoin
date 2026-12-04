@@ -10,6 +10,7 @@
 
 #include <serialize.h>
 #include <util/fs.h>
+#include <util/overflow.h>
 
 struct FlatFilePos
 {
@@ -72,6 +73,10 @@ public:
      */
     uint64_t Allocate(const FlatFilePos& pos, uint64_t add_size, bool& out_of_space) const;
 
+    /** The number of chunks that hold the first `size` bytes of a file. */
+    uint64_t Chunks(uint64_t size) const { return CeilDiv(size, m_chunk_size); }
+    uint64_t ChunkSize() const { return m_chunk_size; }
+
     /**
      * Commit a file to disk, and optionally truncate off extra pre-allocated bytes if final.
      *
@@ -80,6 +85,14 @@ public:
      * @return true on success, false on failure.
      */
     bool Flush(const FlatFilePos& pos, bool finalize = false) const;
+
+    /**
+     * Truncate off a file's pre-allocated bytes, without committing it to disk.
+     *
+     * @param[in] pos The first unwritten position in the file.
+     * @return true on success, false on failure.
+     */
+    bool Truncate(const FlatFilePos& pos) const;
 };
 
 #endif // BITCOIN_FLATFILE_H

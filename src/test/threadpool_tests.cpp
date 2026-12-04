@@ -14,7 +14,10 @@
 
 #include <array>
 #include <functional>
+#include <future>
 #include <latch>
+#include <memory>
+#include <mutex>
 #include <ranges>
 #include <semaphore>
 
@@ -490,6 +493,62 @@ BOOST_AUTO_TEST_CASE(submit_range_of_tasks_complete_successfully)
     BOOST_CHECK_EQUAL(sum, expected_sum);
     BOOST_CHECK_EQUAL(squares_sum, expected_squares_sum);
     BOOST_CHECK_EQUAL(threadPool.WorkQueueSize(), 0);
+}
+
+// A task submitted to the front of the queue runs before the tasks already waiting.
+BOOST_AUTO_TEST_CASE(front_submission_runs_before_waiting_tasks)
+{
+    ThreadPool threadPool(POOL_NAME);
+    threadPool.Start(1);
+    std::counting_semaphore<> blocker(0);
+    const auto blocking_tasks = BlockWorkers(threadPool, blocker, 1);
+
+    std::mutex mutex;
+    std::vector<int> order;
+    const auto record{[&](int n) { std::lock_guard lock{mutex}; order.push_back(n); }};
+    auto first = Submit(threadPool, [&] { record(1); });
+    auto second = Submit(threadPool, [&] { record(2); });
+    auto front = threadPool.Submit([&] { record(0); }, /*front=*/true);
+    BOOST_REQUIRE(front);
+
+    blocker.release(1);
+    WAIT_FOR(blocking_tasks);
+    first.wait();
+    second.wait();
+    front->wait();
+    BOOST_CHECK((order == std::vector<int>{0, 1, 2}));
+    threadPool.Stop();
+}
+
+// A task's callable is let go on the worker without the pool's lock: what it alone holds may submit to the pool
+// from its destructor, and that task runs.
+BOOST_AUTO_TEST_CASE(released_callable_may_submit)
+{
+    ThreadPool threadPool(POOL_NAME);
+    threadPool.Start(1);
+    std::promise<void> signalled;
+    struct SubmitOnRelease {
+        ThreadPool& pool;
+        std::promise<void>& signalled;
+        SubmitOnRelease(ThreadPool& p, std::promise<void>& s) : pool{p}, signalled{s} {}
+        ~SubmitOnRelease()
+        {
+            [[maybe_unused]] const auto task{pool.Submit([&s = signalled] { s.set_value(); })};
+        }
+    };
+    // The worker is held until the task is queued and its future dropped: the future shares the callable, so
+    // the worker lets go of it last, and its destructor runs there.
+    std::promise<void> gate;
+    const std::shared_future<void> opened{gate.get_future().share()};
+    {
+        const auto blocker{threadPool.Submit([opened] { opened.wait(); })};
+        BOOST_REQUIRE(blocker);
+        const auto outer{threadPool.Submit([holder = std::make_shared<SubmitOnRelease>(threadPool, signalled)] {})};
+        BOOST_REQUIRE(outer);
+    }
+    gate.set_value();
+    BOOST_CHECK(signalled.get_future().wait_for(TEST_WAIT_TIMEOUT) == std::future_status::ready);
+    threadPool.Stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

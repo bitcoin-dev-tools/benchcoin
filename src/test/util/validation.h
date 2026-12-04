@@ -35,8 +35,18 @@ public:
 };
 
 struct TestBlockManager : public node::BlockManager {
+    using node::BlockManager::BlockManager;
     /** Test-only method to clear internal state for fuzzing */
     void CleanupForFuzzing();
+    /** Have the next block index write include `index` */
+    void MarkDirty(CBlockIndex* index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { m_dirty_blockindex.insert(index); }
+    /** Whether block file `file`, or its undo file, was written to since its last sync */
+    bool BlockFileUnsynced(int file) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_unsynced_block_files.contains(file); }
+    bool UndoFileUnsynced(int file) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_unsynced_undo_files.contains(file); }
+    /** Where the next undo data of block file `file` is claimed */
+    void SetUndoSize(int file, uint64_t size) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { m_blockfile_info.at(file).nUndoSize = size; }
+    using node::BlockManager::LeaveCursorFile;
+    using node::BlockManager::MaxBlockfileNum;
 };
 
 struct TestChainstateManager : public ChainstateManager {

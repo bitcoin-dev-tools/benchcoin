@@ -28,10 +28,10 @@ inline constexpr int kNumLevels{7};
 inline constexpr int kL0_CompactionTrigger{4};
 
 // Soft limit on number of level-0 files.  We slow down writes at this point.
-inline constexpr int kL0_SlowdownWritesTrigger{8};
+inline constexpr int kL0_SlowdownWritesTrigger{20};
 
 // Maximum number of level-0 files.  We stop writes at this point.
-inline constexpr int kL0_StopWritesTrigger{12};
+inline constexpr int kL0_StopWritesTrigger{36};
 
 // Maximum level to which a new compacted memtable is pushed if it
 // does not create overlap.  We try to push to level 2 to avoid the
